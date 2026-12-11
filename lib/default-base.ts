@@ -13,6 +13,12 @@
 import { spawnSync } from './spawn-sync';
 import { resultLine } from './result-codes';
 
+/** A word pasted into a shell as one argument: left bare when it is plain, single-quoted otherwise (a workflow file named `deploy(staging).yml`). */
+export const shellArg = (s: string) => (/^[\w.\/@][\w.\/@%+=:,-]*$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+export const WORKFLOW_FILE = /^(?!-)(?=[A-Za-z0-9_])[A-Za-z0-9_.()-]+\.ya?ml$/;
+export const WORKFLOW_FILE_64 = /^(?!-)(?=[A-Za-z0-9_])[A-Za-z0-9_.()-]{1,64}\.ya?ml$/;
+export const CHECK_NAME = /^(?!\s)[^\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2060\u2061-\u206f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]{1,100}(?<!\s)$/;
+
 export interface DefaultBase {
   /** The base branch name, or null when nothing resolves. */
   branch: string | null;
@@ -42,6 +48,12 @@ function read(cmd: string, args: string[], cwd: string, timeout: number, env: No
 const commit = (cwd: string, ref: string, env: NodeJS.ProcessEnv = process.env) => read('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`], cwd, 30_000, env);
 const ancestor = (cwd: string, a: string, b: string, env: NodeJS.ProcessEnv = process.env) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { cwd, timeout: 30_000, stdio: 'ignore', env }).status === 0;
 
+/** git's own ref-format verdict for one name. `git check-ref-format --branch` expands `@{u}` and `@{-n}`, so callers that need a literal name reject `@{` themselves. */
+export const checkRefFormat = (b: string) => spawnSync('git', ['check-ref-format', '--branch', b], { encoding: 'utf8', timeout: 5_000 }).status === 0;
+
+/** A base name a printed git command can carry: never option-like, never blank or control-bearing. */
+export const usableBase = (b: string) => b !== '' && !b.startsWith('-') && !b.startsWith('+') && !b.startsWith('=') && !b.startsWith('~') && !b.startsWith('^') && !b.includes('\\') && b !== '@' && !b.includes('@{') && !b.endsWith('.') && !/[\s\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2061-\u206f\ufeff:]/.test(b) && checkRefFormat(b);
+
 export function defaultBaseBranch(cwd: string, remotes: readonly string[] = ['origin'], env: NodeJS.ProcessEnv = process.env): DefaultBase {
   const current = read('git', ['symbolic-ref', '--quiet', 'HEAD'], cwd, 30_000, env).replace(/^refs\/heads\//, '');
   const upstream = current ? read('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], cwd, 30_000, env) : '';
@@ -52,15 +64,15 @@ export function defaultBaseBranch(cwd: string, remotes: readonly string[] = ['or
     const target = read('git', ['symbolic-ref', '--quiet', `${prefix}HEAD`], cwd, 30_000, env);
     if (!target.startsWith(prefix)) continue;
     const branch = target.slice(prefix.length);
-    if (branch !== current && upstream !== `${remote}/${branch}` && commit(cwd, target, env) !== headSha) return { branch, remote };
-    skipped ??= { remote, branch };
+    if (usableBase(branch) && branch !== current && upstream !== `${remote}/${branch}` && commit(cwd, target, env) !== headSha) return { branch, remote };
+    if (usableBase(branch)) skipped ??= { remote, branch };
   }
   if (!isOfflineEnv(env)) {
     const pr = current ? read('gh', ['pr', 'view', '--json', 'baseRefName,isCrossRepository', '-q', PR_BASE], cwd, 5_000, env).split('\n')[0] : '';
-    if (pr) return { branch: pr, skipped };
+    if (pr && usableBase(pr)) return { branch: pr, skipped };
     if (skipped) {
       const live = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(read('git', ['ls-remote', '--symref', skipped.remote, 'HEAD'], cwd, 5_000, env))?.[1];
-      if (live) return { branch: live, remote: skipped.remote, skipped };
+      if (live && usableBase(live)) return { branch: live, remote: skipped.remote, skipped };
     }
   }
   for (const name of ['main', 'master']) {
@@ -71,7 +83,8 @@ export function defaultBaseBranch(cwd: string, remotes: readonly string[] = ['or
 
 /** Why there is no default base: a remote HEAD named the checked-out branch and nothing past it resolved. */
 export function noDefaultBaseLine({ remote, branch }: { remote: string; branch: string }): string {
-  return `${remote}/HEAD names the checked-out branch ${branch}, and no PR base, ${remote}/main or ${remote}/master resolves; pass the base explicitly or run git remote set-head ${remote} <base>`;
+  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]|\s+/g, '_');
+  return `${clean(remote)}/HEAD names the checked-out branch ${clean(branch)}, and no PR base, ${clean(remote)}/main or ${clean(remote)}/master resolves; pass the base explicitly or run git remote set-head ${shellArg(remote)} <base>`;
 }
 
 /**

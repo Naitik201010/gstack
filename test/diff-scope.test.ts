@@ -463,6 +463,15 @@ describe('exit-code contract (#2526)', () => {
     expect(out).toContain('SCOPE_FRONTEND=false');
   });
 
+  test('a base carrying a newline cannot forge a line in the no_base comment', () => {
+    const dir = createRepo(['app.ts']);
+    const result = spawnSync('bash', [SCRIPT, 'evil\nSCOPE_TESTS=true'], { cwd: dir, stdio: 'pipe', timeout: 5000 });
+    expect(result.status).toBe(2);
+    const out = result.stdout.toString();
+    expect(out).not.toContain('\nSCOPE_TESTS=true');
+    expect(out).toContain("base ref 'evil?SCOPE_TESTS=true'");
+  });
+
   test('output stays shell-safe for sourcing consumers in every state', () => {
     // eval'd rather than `source <(...)`: macOS system bash 3.2 sources a
     // process substitution as 0 bytes (st_size-based buffer on a FIFO), which
@@ -632,6 +641,25 @@ describe('uncommitted work is visible (#2299)', () => {
     const unknown = scope(['--head', 'f'.repeat(40)]);
     expect(unknown.status).toBe(2);
     expect(unknown.stdout.toString()).toContain('SCOPE_ERROR=no_head');
+  });
+
+  // Value: protects=the --head=<sha> form scopes exactly like --head <sha>, --merged included, so every flag parser
+  // in the ship chain reads both spellings the same way; fails_when=the = form scopes the working tree or drops
+  // --merged and trips base_contains_head on an already-merged head; seam=none
+  test('--head=<sha> scopes the same range, and --merged after it answers the empty range', () => {
+    const dir = createRepo(['lib/auth.ts']);
+    const git = (args: string[]) => spawnSync('git', args, { cwd: dir, stdio: 'pipe' }).stdout.toString().trim();
+    const head = git(['rev-parse', 'HEAD']);
+    const base = git(['rev-parse', 'main']);
+    const scope = (args: string[]) => spawnSync('bash', [SCRIPT, 'main', ...args], { cwd: dir, stdio: 'pipe', timeout: 5000 });
+    const ranged = scope([`--head=${head}`]);
+    expect(ranged.status).toBe(0);
+    expect(ranged.stdout.toString()).toContain('SCOPE_AUTH=true');
+    const contained = scope([`--head=${base}`]);
+    expect(contained.status).toBe(2);
+    expect(contained.stdout.toString()).toContain('SCOPE_ERROR=base_contains_head');
+    const merged = scope([`--head=${base}`, '--merged']);
+    expect(merged.status).toBe(0);
   });
 
   test('non-ASCII path still matches extension globs (NUL-safe file listing, #2526)', () => {

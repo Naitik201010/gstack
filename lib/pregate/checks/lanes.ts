@@ -42,7 +42,7 @@ import { playwrightSpec } from '../playwright-spec';
 import { launchRuntime } from '../runtime';
 import { cargoModel, type CargoModel } from '../rust';
 import { adapterFor, PIPEFAIL, readFailureExcerpt, readRange, STALL_IDLE, supervise, type Counter, type Supervised } from '../supervise';
-import { ranFiles, runChanged, runReceiptFields, verifyFromRun, type RunProfile } from '../../run-evidence';
+import { ranFiles, runChanged, runReceiptFields, shellArg, verifyFromRun, type RunProfile } from '../../run-evidence';
 import { WINDOWS_BASH_ARG_MAX } from '../../script-invocation';
 import { matchesAny } from '../../ship-policy';
 import { testFileArgs } from '../../test-paths';
@@ -534,7 +534,7 @@ export const REMOTE_GATE_LANE = 'pregate.json/remote_gate';
 /** How many leading lines of a remote gate's output are read for an environment cause: its preamble, before any test output could stream. */
 export const REMOTE_PREAMBLE_LINES = 40;
 /** The `clear` command for an obligation: the remote gate's own output for remote_gate, a run URL otherwise. */
-export const clearHint = (lane: string) => `gstack-pregate clear --remote ${lane} ${lane === REMOTE_GATE_LANE ? '--receipt <gate output file>' : '--run-url <url>'}`;
+export const clearHint = (lane: string) => `gstack-pregate clear --remote ${shellArg(lane)} ${lane === REMOTE_GATE_LANE ? '--receipt <gate output file>' : '--run-url <url>'}`;
 export interface RemoteReport { tree: string; tests: number; failed: number; spent?: string }
 
 /** The last `PREGATE_REMOTE: tree=<tree> tests=<n> failed=<n> [spent=<usd>]` line in a remote gate's output. */
@@ -613,7 +613,7 @@ async function runSelected(ctx: PregateContext, sel: Selection, base: CheckResul
   if (smallMachine) {
     const obligation = remoteObligation(ctx, sel);
     const route = obligation.lane === REMOTE_GATE_LANE && ctx.config.remote_gate_runs && ctx.ciCarry !== false
-      ? `a verified CI run at this tree clears it: push, then gstack-ci-carry wait --base ${ctx.base} and rerun gstack-pregate --allow-repo-commands (a pull_request run of a branch behind its base tested the merge, another tree: dispatch the workflow on the branch); or opt in to the VM: gstack-pregate --remote --spend-cap <usd> --allow-repo-commands`
+      ? `a verified CI run at this tree clears it: push, then gstack-ci-carry wait --base ${shellArg(ctx.base)} and rerun gstack-pregate --allow-repo-commands (a pull_request run of a branch behind its base tested the merge, another tree: dispatch the workflow on the branch); or opt in to the VM: gstack-pregate --remote --spend-cap <usd> --allow-repo-commands`
       : `run it, then ${clearHint(obligation.lane)}, or gstack-pregate --remote --spend-cap <usd> --allow-repo-commands`;
     return { ...base, status: 'requires-remote', remote: [...sel.remote, obligation], lines: [...lines, `requires-remote ${obligation.lane}: ${ctx.cores} cores (under ${SMALL_MACHINE_CORES}); ${sel.gateTests.length} local test file(s) recorded for the remote gate, not run here`, `run: ${obligation.command}`], detail: `${sel.gateTests.length} local test file(s) recorded as requires-remote ${obligation.lane} (${ctx.cores} cores, under ${SMALL_MACHINE_CORES}); ${route}` };
   }

@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { baseContainsHead, defaultBaseBranch } from '../lib/default-base';
+import { baseContainsHead, defaultBaseBranch, usableBase } from '../lib/default-base';
 import { buildContext } from '../lib/pregate/context';
 import { runScriptSync } from '../lib/script-invocation';
 import { extractReceipt } from '../lib/ship-receipt';
@@ -21,7 +21,7 @@ const ROOT = path.resolve(import.meta.dir, '..');
 const BIN = (name: string) => path.join(ROOT, 'bin', name);
 const big = Array.from({ length: 80 }, (_, i) => `exports.f${i} = () => ${i};`).join('\n') + '\n';
 
-interface Fx { root: string; origin: string; clone: string; control: string; noMain: string; alias: string; trunk: string; develop: string; home: string; failGh: string; releaseGh: string; env: Record<string, string> }
+interface Fx { root: string; origin: string; clone: string; control: string; noMain: string; alias: string; trunk: string; develop: string; home: string; failGh: string; releaseGh: string; dashGh: string; env: Record<string, string> }
 let fx: Fx;
 
 function run(cmd: string, args: string[], cwd: string, env: Record<string, string> = fx.env) {
@@ -50,8 +50,9 @@ beforeAll(() => {
   fs.writeFileSync(gitconfig, '[user]\n\tname = fixture\n\temail = fixture@test\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n');
   const failGh = stub(path.join(root, 'gh-fail'), 'exit 1');
   const releaseGh = stub(path.join(root, 'gh-release'), 'echo release');
+  const dashGh = stub(path.join(root, 'gh-dash'), 'echo -evil');
   const env = { HOME: home, GSTACK_STATE_ROOT: home, GSTACK_HOME: home, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1', PATH: `${failGh}${path.delimiter}${process.env.PATH}` };
-  fx = { root, origin: path.join(root, 'origin.git'), clone: path.join(root, 'clone'), control: path.join(root, 'control'), noMain: path.join(root, 'nomain'), alias: path.join(root, 'alias'), trunk: path.join(root, 'trunk'), develop: path.join(root, 'develop'), home, failGh, releaseGh, env };
+  fx = { root, origin: path.join(root, 'origin.git'), clone: path.join(root, 'clone'), control: path.join(root, 'control'), noMain: path.join(root, 'nomain'), alias: path.join(root, 'alias'), trunk: path.join(root, 'trunk'), develop: path.join(root, 'develop'), home, failGh, releaseGh, dashGh, env };
   const seed = path.join(root, 'seed');
   run('git', ['init', '-q', '--bare', '-b', 'main', fx.origin], root);
   run('git', ['init', '-q', '-b', 'main', seed], root);
@@ -113,17 +114,61 @@ describe('the fixture is the reported checkout', () => {
 });
 
 describe('resolveBaseBranch skips an origin/HEAD that names the checked-out branch', () => {
-  // Value: protects=ship-queue, pregate and the receipt writer default to the PR's real base, never the branch itself; fails_when=
-  //   origin/HEAD naming the PR branch is taken as the base; seam=lib/default-base.ts
+  // Value: protects=ship-queue, pregate and the receipt writer default to the PR's real base, never the branch itself, and refuse an explicit base that is dash-leading or carries whitespace/controls; fails_when=
+  //   origin/HEAD naming the PR branch is taken as the base; why_new=usable-base refusal shipped with one explicit-dash row; seam=lib/default-base.ts
   test('origin/main on the bug checkout, the PR base when gh names one, explicit --base as given; the control is unchanged', () => {
     withEnv(fx.env, () => {
       expect(resolveBaseBranch(fx.clone)).toBe('main');
       expect(resolveBaseBranch(fx.clone, 'pr-branch')).toBe('pr-branch');
       expect(resolveBaseBranch(fx.control)).toBe('main');
+      expect(() => resolveBaseBranch(fx.control, '-evil')).toThrow('unusable --base');
+      expect(() => resolveBaseBranch(fx.control, 'a b')).toThrow('unusable --base');
+      expect(() => resolveBaseBranch(fx.control, 'origin/-evil')).toThrow('unusable --base');
+      expect(() => resolveBaseBranch(fx.control, 'a:b')).toThrow('unusable --base');
+      expect(() => resolveBaseBranch(fx.control, 'a..b')).toThrow('unusable --base');
+      expect(() => resolveBaseBranch(fx.control, '   ')).toThrow('unusable --base');
+      expect(() => resolveBaseBranch(fx.control, 'origin/')).toThrow('unusable --base');
+      expect(resolveBaseBranch(fx.control, '')).toBe('main');
+      expect(usableBase('+main')).toBe(false);
+      expect(usableBase('=main')).toBe(false);
+      expect(usableBase('~main')).toBe(false);
+      expect(usableBase('^main')).toBe(false);
+      expect(usableBase('main~1')).toBe(false);
+      expect(usableBase('*')).toBe(false);
+      expect(usableBase('a?b')).toBe(false);
+      expect(usableBase('a[b')).toBe(false);
+      expect(usableBase('a/.lock/b')).toBe(false);
+      expect(usableBase('main')).toBe(true);
+      expect(usableBase('release(x)')).toBe(true);
+      expect(usableBase('-evil')).toBe(false);
+      expect(usableBase('a b')).toBe(false);
+      expect(usableBase('a:b')).toBe(false);
+      expect(usableBase('a..b')).toBe(false);
+      expect(usableBase('a\\b')).toBe(false);
+      expect(usableBase('@')).toBe(false);
+      expect(usableBase('main.')).toBe(false);
+      expect(usableBase('a\u200bb')).toBe(false);
+      expect(usableBase('a\u2028b')).toBe(false);
+      expect(usableBase('a//b')).toBe(false);
+      expect(usableBase('a@{1}')).toBe(false);
+      expect(usableBase('@{-1}')).toBe(false);
+      expect(usableBase('a\u2061b')).toBe(false);
+      expect(usableBase('a\ufeffb')).toBe(false);
+      expect(usableBase('a\u202eb')).toBe(false);
+      expect(usableBase('/main')).toBe(false);
+      expect(usableBase('main/')).toBe(false);
+      expect(usableBase('.hidden')).toBe(false);
+      expect(usableBase('foo.lock')).toBe(false);
+      expect(usableBase('')).toBe(false);
       git(fx.control, 'checkout', '-q', 'main');
       try { expect(resolveBaseBranch(fx.control)).toBe('main'); } finally { git(fx.control, 'checkout', '-q', 'pr-branch'); }
     });
     withEnv({ ...fx.env, PATH: `${fx.releaseGh}${path.delimiter}${process.env.PATH}` }, () => expect(resolveBaseBranch(fx.clone)).toBe('release'));
+    withEnv({ ...fx.env, PATH: `${fx.dashGh}${path.delimiter}${process.env.PATH}` }, () => expect(resolveBaseBranch(fx.clone)).toBe('main'));
+    git(fx.origin, 'symbolic-ref', 'HEAD', 'refs/heads/-evil');
+    try { expect(resolveBaseBranch(fx.clone)).toBe('main'); } finally { git(fx.origin, 'symbolic-ref', 'HEAD', 'refs/heads/main'); }
+    git(fx.clone, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/-evil');
+    try { expect(resolveBaseBranch(fx.clone)).toBe('main'); } finally { git(fx.clone, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'); }
   });
 });
 

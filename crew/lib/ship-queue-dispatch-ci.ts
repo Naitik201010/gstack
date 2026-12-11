@@ -15,8 +15,11 @@
  * branch, so the dispatch could only fail.
  */
 import * as fs from 'node:fs';
+import { baseBranchOf } from '../../lib/pregate/remote-receipt';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
 import * as path from 'node:path';
 import { pollDelayMs } from '../../lib/gh-poll';
+import { shellArg } from '../../lib/run-evidence';
 import type { PregateFile } from '../../lib/headless-artifacts';
 import { PREGATE_OUT_REL, clearObligation, readPregateFile, writePregateFile } from '../../lib/pregate/index';
 import type { QueueContext } from '../../lib/ship-queue';
@@ -50,39 +53,41 @@ export async function dispatchCi(ctx: QueueContext, o: DispatchCiOptions): Promi
   for (const wf of o.workflows) {
     const atHead = runsAt(ctx, wf, branch, head);
     const prior = atHead.find(r => r.status === 'completed');
-    if (prior) { lines.push(`CI_DISPATCH: ${wf} not dispatched (run ${prior.databaseId} already concluded ${prior.conclusion ?? 'unknown'} at this head)`); concluded.set(wf, prior); continue; }
+    if (prior) { lines.push(`CI_DISPATCH: ${shellArg(wf)} not dispatched (run ${prior.databaseId} already concluded ${clean(prior.conclusion ?? 'unknown')} at this head)`); concluded.set(wf, prior); continue; }
     const live = atHead[0];
     const wfPath = `.github/workflows/${wf}`;
     if (!live && git(ctx.repoRoot, ['cat-file', '-e', `${head}^{commit}`]).ok && git(ctx.repoRoot, ['cat-file', '-e', `${ctx.remote ?? 'origin'}/${ctx.base}:${wfPath}`]).ok && !git(ctx.repoRoot, ['cat-file', '-e', `${head}:${wfPath}`]).ok) {
-      lines.push(`CI_DISPATCH: ${wf} not dispatched (${wfPath} is on ${ctx.base} but not in ${head.slice(0, 12)}; the branch predates it, so its pull_request run comes with the stamp commit)`);
+      lines.push(`CI_DISPATCH: ${shellArg(wf)} not dispatched (${wfPath} is on ${ctx.base} but not in ${head.slice(0, 12)}; the branch predates it, so its pull_request run comes with the stamp commit)`);
       continue;
     }
     if (!live) {
       const d = ctx.gh(['workflow', 'run', wf, '--ref', branch]);
-      if (!d.ok) return { lines, failure: { code: 'QUEUE_NOT_READY', message: `gh workflow run ${wf} --ref ${branch} failed (${(d.err ?? d.out).trim().replace(/\s+/g, ' ').slice(0, 120) || 'no output'})` } };
+      if (!d.ok) return { lines, failure: { code: 'QUEUE_NOT_READY', message: `gh workflow run ${shellArg(wf)} --ref ${shellArg(branch)} failed (${(d.err ?? d.out).trim().replace(/\s+/g, ' ').slice(0, 120) || 'no output'})` } };
     }
     let run: RunRow | undefined = live;
     for (;;) {
       run = run && slug ? runView(ctx, slug, run.databaseId) ?? run : runsAt(ctx, wf, branch, head)[0];
       if (run?.status === 'completed') break;
-      if (Date.now() >= deadline) return { lines: [...lines, `CI_DISPATCH: ${wf} --ref ${branch} ${run ? `run ${run.databaseId} ${run.url} ${run.status}` : 'no run appeared'}`], failure: { code: 'QUEUE_TRAIN_PENDING', message: `${wf} ${run ? `run ${run.databaseId} is still ${run.status}` : 'has no workflow_dispatch run at this head yet'} at the --dispatch-ci timeout; rerun ready --dispatch-ci to continue waiting` } };
+      if (Date.now() >= deadline) return { lines: [...lines, `CI_DISPATCH: ${shellArg(wf)} --ref ${shellArg(branch)} ${run ? `run ${run.databaseId} ${clean(run.url)} ${clean(run.status)}` : 'no run appeared'}`], failure: { code: 'QUEUE_TRAIN_PENDING', message: `${clean(wf)} ${run ? `run ${run.databaseId} is still ${clean(run.status)}` : 'has no workflow_dispatch run at this head yet'} at the --dispatch-ci timeout; rerun ready --dispatch-ci to continue waiting` } };
       await sleep(pollDelayMs(o.pollMs));
     }
-    lines.push(`CI_DISPATCH: ${wf} --ref ${branch} run ${run.databaseId} ${run.url} ${run.conclusion ?? 'unknown'}`);
+    lines.push(`CI_DISPATCH: ${shellArg(wf)} --ref ${shellArg(branch)} run ${run.databaseId} ${clean(run.url)} ${clean(run.conclusion ?? 'unknown')}`);
     concluded.set(wf, run);
   }
   const red = [...concluded.entries()].filter(([, r]) => r.conclusion !== 'success');
-  if (red.length) return { lines, failure: { code: 'QUEUE_NOT_READY', message: red.map(([wf, r]) => `${wf} run ${r.databaseId} concluded ${r.conclusion ?? 'unknown'} at ${head.slice(0, 12)}`).join('; ') + '; a red run clears no lane' } };
+  if (red.length) return { lines, failure: { code: 'QUEUE_NOT_READY', message: red.map(([wf, r]) => `${clean(wf)} run ${r.databaseId} concluded ${clean(r.conclusion ?? 'unknown')} at ${head.slice(0, 12)}`).join('; ') + '; a red run clears no lane' } };
   const pregateFile = path.resolve(ctx.repoRoot, o.pregate ?? PREGATE_OUT_REL);
   if (!fs.existsSync(pregateFile)) return { lines };
   const read = readPregateFile(pregateFile);
   if (!read.file) return { lines };
+  const recordedBase = baseBranchOf(read.file.base);
+  if ((recordedBase && recordedBase !== ctx.base) || (!recordedBase && typeof read.file.base === 'string' && read.file.base.trim() !== '')) return { lines, failure: { code: 'QUEUE_NOT_READY', message: `the pregate record was made against ${recordedBase ? `origin/${recordedBase}` : clean(read.file.base ?? 'none')} but the queue base is origin/${ctx.base}; rerun pregate on this base before clearing` } };
   let file: PregateFile = read.file;
   let changed = false;
   for (const lane of (file.requires_remote ?? []).filter(l => !l.receipt && concluded.has(l.workflow))) {
     const run = concluded.get(lane.workflow)!;
     file = clearObligation(file, lane.lane, run.url, `gstack-ship-queue ready --dispatch-ci ${new Date().toISOString()}`);
-    lines.push(`PREGATE_CLEARED: ${lane.lane} ${run.url}`);
+    lines.push(`PREGATE_CLEARED: ${clean(lane.lane)} ${clean(run.url)}`);
     changed = true;
   }
   if (changed) writePregateFile(ctx.repoRoot, pregateFile, file);

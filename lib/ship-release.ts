@@ -15,9 +15,12 @@ import { mergeChangelogs, normalizeChangelog } from './changelog-check';
 import { versionAtRef } from './restamp';
 import { classifyPath } from './review-depth';
 import { matchesAny, resolveBaseBranch } from './ship-policy';
+import { usableBase } from './default-base';
 import { absorbedByBase, baseHolds, boundedPaths, comparePath, contextPacket, gateEditedPaths, isTestCode, PACKET_SECTION_CAP, readScopedReview, touchedPaths, type BoundedKind, type PatchSides } from './ship-patch';
 import { extractReceipt, heldBy, receiptRuns, runId } from './ship-receipt';
 import { finishRun, readRunRecord } from './ship-run-record';
+import { shellArg } from './run-evidence';
+import { locate, readRecord } from './approval-record';
 import { mechanicalPaths, writeMechanicalRecord } from './ship-mechanical';
 import { uidSidecars } from './ship-sidecar';
 import type { MechanicalConstant } from './ship-policy-mechanical';
@@ -266,7 +269,7 @@ type RouteOpts = { docsRechecked: boolean; contextReviewed?: string; audited: Re
  */
 function reviewedBaseCommit(cwd: string, baseRef: string, reviewedBase: string, metadata: string[], r: Report): ReviewedBase | null {
   const rb = git(cwd, ['rev-parse', '--verify', '--quiet', `${reviewedBase}^{commit}`]).stdout.trim();
-  if (!rb) { r.stop(`--reviewed-base ${reviewedBase.slice(0, 40)} is not a commit in this clone: pass the merge base saved with the reviewed tree (git merge-base ${baseRef} HEAD at Step 11)`); return null; }
+  if (!rb) { r.stop(`--reviewed-base ${reviewedBase.slice(0, 40)} is not a commit in this clone: pass the merge base saved with the reviewed tree (git merge-base ${shellArg(baseRef)} HEAD at Step 11)`); return null; }
   if (git(cwd, ['merge-base', '--is-ancestor', rb, baseRef]).status === 0) return { commit: rb, parent: false };
   const cb = git(cwd, ['merge-base', baseRef, 'HEAD']).stdout.trim();
   const at = cb && git(cwd, ['merge-base', '--is-ancestor', rb, 'HEAD']).status === 0 ? heldBy(cwd, rb, cb, [':(top)', ...metadata]) : null;
@@ -314,7 +317,7 @@ function route(cwd: string, base: string, reviewed: string, reviewedBase: Review
   if (!/^[0-9a-f]{40,64}$/.test(now)) { r.stop('gstack-wtree printed no tree; the stage 2 comparison is blocked'); return null; }
   const changedSet = touchedPaths(cwd, reviewed, now);
   if (!changedSet) { r.stop(`the reviewed tree ${reviewed} is unreadable: a missing snapshot blocks stage 2`); return null; }
-  const baseRef = `origin/${base.replace(/^origin\//, '')}`;
+  const baseRef = `origin/${base}`;
   let sides: PatchSides | undefined;
   let touched = new Set<string>();
   let shipped = new Set<string>();
@@ -450,7 +453,7 @@ function docsFresh(cwd: string, base: string, postFile: string, moved: readonly 
       return false;
     }
   }
-  const baseRef = `origin/${base.replace(/^origin\//, '')}`;
+  const baseRef = `origin/${base}`;
   const nul = (out: string) => out.split('\0').filter(Boolean);
   const auditBase = patchBase(cwd, baseRef, record.head, parent);
   const nowBase = git(cwd, ['merge-base', baseRef, 'HEAD']).stdout.trim();
@@ -550,7 +553,7 @@ async function finishStages(argv: readonly string[], cwd: string): Promise<Repor
   const mechanical: MechanicalConstant[] = Array.isArray(policy?.mechanical_retake) ? policy!.mechanical_retake : [];
   const reviewedBaseArg = flag('--reviewed-base');
   const fragments = typeof policy?.changelog_fragments?.dir === 'string' ? [`:(top,exclude,glob)${policy.changelog_fragments.dir.replace(/\/+$/, '')}/*.md`] : [];
-  const reviewedBase = reviewedBaseArg === undefined ? undefined : reviewedBaseCommit(cwd, `origin/${base.replace(/^origin\//, '')}`, reviewedBaseArg, [...releasePaths(policy, cwd, flag('--reviewed-tree')!, base, true).map(p => `:(top,exclude,literal)${p}`), ...fragments], r);
+  const reviewedBase = reviewedBaseArg === undefined ? undefined : reviewedBaseCommit(cwd, `origin/${base}`, reviewedBaseArg, [...releasePaths(policy, cwd, flag('--reviewed-tree')!, base, true).map(p => `:(top,exclude,literal)${p}`), ...fragments], r);
   if (reviewedBase === null) return r;
   const baseRelease = reviewedBase?.parent ? releasePaths(policy, cwd, git(cwd, ['merge-base', `origin/${base.replace(/^origin\//, '')}`, 'HEAD']).stdout.trim(), base, true) : undefined;
   const routed = route(cwd, base, flag('--reviewed-tree')!, reviewedBase, release, { docsRechecked: has('--docs-rechecked'), contextReviewed: flag('--context-reviewed'), audited, bookkeeping, mechanical, testCode: globs('test_code'), excluded: [...globs('review_exclude_paths'), ...forbidden], reviewExclude: globs('review_exclude_paths').length > 0, riskPaths: Array.isArray(policy?.review?.risk_paths) ? policy!.review.risk_paths.filter((g: unknown): g is string => typeof g === 'string') : [], baseRelease }, r);
@@ -581,7 +584,7 @@ async function finishStages(argv: readonly string[], cwd: string): Promise<Repor
     r.add(line.replace(/ log=\S+/, ''));
     if (!/EVIDENCE: FRESH/.test(line)) return r.stop(`lane ${l.label} is not FRESH after one rerun: Step 16 stage 4 recovery`);
   }
-  const laneArgs = list.map(l => `--lane '${l.label}=${l.command.replace(/'/g, `'\\''`)}'`).join(' ');
+  const laneArgs = list.map(l => `--lane ${shellArg(`${l.label}=${l.command}`)}`).join(' ');
   if (deferred.length) {
     const where = gitPath(cwd, 'gstack/pregate-finish-preflight.json');
     if (!where.ok) return r.stop(`the preflight record has no place to go (${where.error}); rerun finish`);
@@ -593,7 +596,7 @@ async function finishStages(argv: readonly string[], cwd: string): Promise<Repor
     const verdict = /^PREGATE: (.+?) tree=/m.exec(pg.stdout + pg.stderr)?.[1] ?? `unreadable (exit ${pg.status})`;
     r.add(`PREGATE: preflight ${verdict} on the stamped tree (the tests stage runs in accept, carried from CI)`);
     if (!/^(pass|warn)/.test(verdict)) return r.stop(`pregate preflight ${verdict} on the stamped tree: fix it, then rerun finish`);
-    return r.next(`Step 16 stage 5, then Step 17's guard block and gstack-ship-release push; then gstack-ship-release accept --base ${base} ${laneArgs} carries ${deferred.join(', ')} from CI at the pushed head`);
+    return r.next(`Step 16 stage 5, then Step 17's guard block and gstack-ship-release push; then gstack-ship-release accept --base ${shellArg(base)} ${laneArgs} carries ${deferred.join(', ')} from CI at the pushed head`);
   }
   const v = bin(cwd, 'gstack-pregate', ['verify', '--base', base], 60_000);
   if (v.status === 0) r.add('PREGATE: verify ok on the stamped tree');
@@ -637,7 +640,7 @@ export async function accept(argv: readonly string[], cwd: string): Promise<Repo
     if (!p) return r.stop(`ship_lanes_from names ${name}, which is not a run_profiles entry on origin/${base}`);
     const w = await waitForRun(runCheck.deps, { workflow: p.workflow, events: p.events, head, timeoutMs: waitS * 1000, intervalMs: MIN_POLL_MS, sleep: ms => new Promise(res => setTimeout(res, ms)), clock: Date.now });
     r.add(`CI_WAIT: ${w.state} ${name} ${'run' in w ? `run=${w.run.id}/${w.run.run_attempt}` : w.reason}`);
-    if (w.state === 'running') return r.stop(`${p.workflow} run ${w.run.id} at ${head.slice(0, 12)} is still running: rerun accept (or gstack-ci-carry wait --base ${base} in the background, then accept)`);
+    if (w.state === 'running') return r.stop(`${p.workflow} run ${w.run.id} at ${head.slice(0, 12)} is still running: rerun accept (or gstack-ci-carry wait --base ${shellArg(base)} in the background, then accept)`);
     if (w.state === 'red') return r.stop(`${p.workflow} run ${w.run.id} failed (${short(w.failing, 4) || 'no failing job named'}): Step 5 triage on its logs; fix, commit, push, then accept again`);
     if (w.state === 'none') return r.stop(`${w.reason}: push the branch (a pull_request or workflow_dispatch run must exist at HEAD), then accept again`);
   }
@@ -764,6 +767,7 @@ async function pushOnce(argv: readonly string[], cwd: string, r: Report): Promis
   try { if (!remote.stdout.trim()) plain = checkBranch(branch, loadPlainTitlePolicy(git(cwd, ['rev-parse', '--show-toplevel']).stdout.trim())); }
   catch (e: any) { return refuse(`.gstack/plain-titles.json is invalid (${e.message}): fix it, then rerun push`); }
   if (plain.length) { r.add(`BRANCH: refused ${plain.map(f => `"${f.match}"`).join(', ')}`); return refuse(`the branch name ${branch} is not plain words (docs/ship-policy.md#plain-titles): rename it with git branch -m <plain words>[-<issue code>], then rerun push --branch <new name>`); }
+  if (!usableBase(branch)) return refuse(`the branch name ${branch} is not a usable branch name; an option-like branch name would be parsed by git push, so rename it with git branch -m <plain words>, then rerun push`);
   const p = git(cwd, ['push', '-u', 'origin', branch], 600_000);
   if (p.status !== 0) {
     if (/^remote: error: GH007:|\[remote rejected\][^\n]*\(push declined due to email privacy restrictions\)/m.test(p.stderr)) return refuse(`GitHub refused the push (GH007): a commit carries the private email address your account blocks from command-line pushes. Set git config user.email to your GitHub noreply address (github.com/settings/emails), rewrite every commit that carries the private one (git rebase origin/${flag('--base') ?? '<base>'} --exec 'git commit --amend --reset-author --no-edit'), repeat Step 16, then push; a fetch and merge will not fix it`, 'PUSH_REJECTED');
@@ -778,11 +782,19 @@ async function pushOnce(argv: readonly string[], cwd: string, r: Report): Promis
 }
 
 export async function release(argv: readonly string[], cwd: string): Promise<{ text: string; exit: number }> {
-  const [cmd, ...rest] = argv;
+  const normalized: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === '--base' && argv[i + 1] !== undefined) normalized.push(a, argv[++i]!.trim().replace(/^origin\//, ''));
+    else if (a.startsWith('--base=')) normalized.push('--base', a.slice(7).trim().replace(/^origin\//, ''));
+    else normalized.push(a);
+  }
+  const [cmd, ...rest] = normalized;
   const { flag, has } = flagReader(rest);
   if (!cmd || cmd === '--help' || cmd === '-h' || has('--help')) return { text: RELEASE_HELP + '\n', exit: cmd ? 0 : 2 };
   const usage = (m: string) => ({ text: `gstack-ship-release: ${m}\n${cmd === 'push' ? `${pushFailedLine('PUSH_REFUSED')}\n` : ''}`, exit: 2 });
   if (cmd !== 'push' && !flag('--base')) return usage(`${cmd} needs --base <base>`);
+  if (flag('--base') !== undefined && !usableBase(flag('--base')!.replace(/^origin\//, ''))) return usage(`unusable --base ${JSON.stringify(flag('--base'))}: is not a usable branch name (git check-ref-format refuses it)`);
   if (cmd === 'push' && !flag('--branch')) return usage('push needs --branch <the branch Step 1 saved>');
   if (cmd === 'accept' && !(lanes(rest) as unknown[]).length) return usage('accept needs at least one --lane <label>=<command> (the Step 5 lanes)');
   if (typeof lanes(rest) === 'string') return usage(lanes(rest) as string);

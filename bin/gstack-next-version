@@ -38,6 +38,8 @@
 //   3 — util bug (unexpected exception)
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { shellArg } from '../lib/run-evidence';
+import { usableBase } from '../lib/default-base';
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -484,6 +486,7 @@ function markActiveSiblings(siblings: Sibling[], baseVersion: Version): Sibling[
 
 function parseArgs(argv: string[]): { base: string; bump: Bump; current: string; workspaceRoot?: string; excludePR: number | null; versionPath?: string; summary: boolean; shipSummary: boolean; help: boolean } {
   let base = "";
+  let explicitBase = false;
   let bump: Bump | "" = "";
   let current = "";
   let workspaceRoot: string | undefined;
@@ -494,8 +497,14 @@ function parseArgs(argv: string[]): { base: string; bump: Bump; current: string;
   let help = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--base") base = argv[++i] ?? "";
+    if (a === "--base") { base = argv[++i] ?? ""; explicitBase = true; }
+    else if (a.startsWith("--base=")) { base = a.slice(7); explicitBase = true; }
     else if (a === "--bump") bump = (argv[++i] ?? "") as Bump;
+    else if (a.startsWith("--bump=")) bump = a.slice(7) as Bump;
+    else if (a.startsWith("--current-version=")) current = a.slice(18);
+    else if (a.startsWith("--workspace-root=")) workspaceRoot = a.slice(17);
+    else if (a.startsWith("--version-path=")) versionPath = a.slice(15);
+    else if (a.startsWith("--exclude-pr=")) { const n = Number(a.slice(13)); excludePR = Number.isFinite(n) && n > 0 ? n : null; }
     else if (a === "--current-version") current = argv[++i] ?? "";
     else if (a === "--workspace-root") workspaceRoot = argv[++i];
     else if (a === "--version-path") versionPath = argv[++i];
@@ -518,6 +527,7 @@ function parseArgs(argv: string[]): { base: string; bump: Bump; current: string;
     try {
       const head = execFileSync("git", ["symbolic-ref", "refs/remotes/origin/HEAD"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       base = head.replace("refs/remotes/origin/", "");
+      if (base && !usableBase(base)) base = "";
     } catch {
       // fall through to the rev-parse probes
     }
@@ -533,6 +543,11 @@ function parseArgs(argv: string[]): { base: string; bump: Bump; current: string;
       }
     }
     if (!base) base = "main";
+  }
+  if (explicitBase) base = base.replace(/^origin\//, "");
+  if (explicitBase && !usableBase(base)) {
+    console.error(`Error: --base must be a usable branch name (got ${JSON.stringify(base)})`);
+    process.exit(2);
   }
   if (!bump) {
     console.error("Error: --bump is required (major|minor|patch|micro)");
@@ -813,7 +828,7 @@ function fetchGitClaimed(
         warnings.push(
           `origin/${branch}: VERSION unreadable even after a targeted fetch — ` +
             `counted as an UNKNOWN claim; allocation may collide with this branch. ` +
-            `Run \`git fetch origin ${branch}\` and re-run to verify.`,
+            `Run \`git fetch origin ${shellArg(`+refs/heads/${branch}:refs/remotes/origin/${branch}`)}\` and re-run to verify.`,
         );
       }
     }
@@ -841,7 +856,7 @@ function fetchGitClaimed(
       );
     }
   } else {
-    warnings.push(`git log ${base} failed; shipped-version scan unavailable`);
+    warnings.push(`git log ${shellArg(base)} failed; shipped-version scan unavailable`);
   }
 
   return claims;

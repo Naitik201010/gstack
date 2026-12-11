@@ -23,6 +23,8 @@
  * followed by a green gate on a later commit (the hold, on_red hold-release).
  */
 import * as fs from 'node:fs';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
+import { shellArg } from '../../lib/run-evidence';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { DISPATCH_INPUTS, makeNonce } from '../../scripts/eval-bg';
@@ -184,13 +186,13 @@ function follow(env: GateEnv, workflow: string, nonce: string, known: number | n
     if (!run) {
       const runs = ghJson<{ workflow_runs?: Run[] }>(env, ['api', '-X', 'GET', `repos/${env.repo}/actions/workflows/${workflow}/runs`, '-f', 'event=workflow_dispatch', '-f', 'per_page=30']);
       run = runs?.workflow_runs?.find(r => (r.display_title ?? '').includes(`eval-bg ${nonce}]`)) ?? null;
-      if (run) lines.push(`RELEASE: run ${run.id} ${run.html_url ?? ''}`.trim());
+      if (run) lines.push(`RELEASE: run ${run.id} ${clean(run.html_url ?? '')}`.trim());
     } else if (run.status === 'completed') return run;
     if (env.now() >= env.deadline) break;
     env.sleep(pollDelayMs(env.pollMs));
     if (run) run = ghJson<Run>(env, ['api', `repos/${env.repo}/actions/runs/${run.id}`]) ?? run;
   }
-  lines.push(`RELEASE: ${run ? `run ${run.id} is still ${run.status}` : `no run for nonce ${nonce} yet`} at the deadline; the record stays resumable`);
+  lines.push(`RELEASE: ${run ? `run ${run.id} is still ${clean(run.status)}` : `no run for nonce ${clean(nonce)} yet`} at the deadline; the record stays resumable`);
   return run;
 }
 
@@ -260,7 +262,7 @@ export function runGate(env: GateEnv, o: RunOptions): GateOut {
   const since = greenBase(c.records, sha, c.isAncestor)?.sha ?? c.stable;
   const pending = since ? firstParents(env, since, sha)?.length ?? null : null;
   lines.push(`RELEASE: gate sha=${sha} since=${short(since)} (${since === c.stable ? gate.stable_ref : 'last green gate'}) pending=${pending ?? 'unknown'} stable=${short(c.stable)}`);
-  if (o.dryRun) { lines.push(`RELEASE: dry run: would dispatch ${gate.gate_workflow} on ${gate.branch}@${short(sha)} (full gate, about $37); nothing written`); return out('dry-run', sha); }
+  if (o.dryRun) { lines.push(`RELEASE: dry run: would dispatch ${shellArg(gate.gate_workflow)} on ${shellArg(gate.branch)}@${short(sha)} (full gate, about $37); nothing written`); return out('dry-run', sha); }
   const now = nowIso();
   const rec: ReleaseRecord = prior?.verdict === 'PENDING' ? prior : {
     schema: 1, kind: 'release', repo_key: c.repoKey, sha, tree: env.git(['rev-parse', `${sha}^{tree}`]).out, branch: gate.branch, stable: c.stable, since,
@@ -271,7 +273,7 @@ export function runGate(env: GateEnv, o: RunOptions): GateOut {
     if (!save(env, rec, lines)) { lines.push(`RELEASE: incomplete sha=${sha} run=- (the record did not reach ${env.remote}; nothing dispatched, so no run repeats a paid gate)`); return out('failed', sha); }
     const failed = dispatch(env, gate.gate_workflow, gate.branch, { [DISPATCH_INPUTS.evalsAll]: 'true', [DISPATCH_INPUTS.expectedSha]: sha, [DISPATCH_INPUTS.nonce]: rec.nonce });
     if (failed) { Object.assign(rec, { verdict: 'INCOMPLETE', detail: `the gate dispatch failed (${failed})` }); save(env, rec, lines); lines.push(`RELEASE: incomplete sha=${sha} run=- (${rec.detail})`); return out('failed', sha); }
-    lines.push(`RELEASE: dispatched ${gate.gate_workflow} on ${gate.branch}@${short(sha)} (nonce ${rec.nonce})`);
+    lines.push(`RELEASE: dispatched ${shellArg(gate.gate_workflow)} on ${shellArg(gate.branch)}@${short(sha)} (nonce ${rec.nonce})`);
   } else lines.push(`RELEASE: resuming the pending gate on ${short(sha)} (nonce ${rec.nonce})`);
   const run = follow(env, gate.gate_workflow, rec.nonce, rec.run?.id ?? null, lines);
   if (run) rec.run = runRef(env, run);
@@ -286,21 +288,21 @@ export function runGate(env: GateEnv, o: RunOptions): GateOut {
     flaky: [...new Set(flakes.split('\n').flatMap(l => { try { const f = JSON.parse(l); return typeof f?.case === 'string' ? [f.case] : []; } catch { return []; } }))].sort(),
   });
   save(env, rec, lines);
-  if (rec.flaky.length) lines.push(`RELEASE: flaky (failed once, passed its one rule-16 rerun in run ${run.id}): ${rec.flaky.join(', ')}`);
+  if (rec.flaky.length) lines.push(`RELEASE: flaky (failed once, passed its one rule-16 rerun in run ${run.id}): ${rec.flaky.map(clean).join(', ')}`);
   if (rec.verdict === 'GREEN') {
     lines.push(`RELEASE: green sha=${sha} stable=${c.stable ?? 'none'} run=${run.id} cost=${usd(rec.cost_usd)}`,
       `RELEASE: ${gate.check_name} success goes on ${short(sha)}; crew/scripts/release-cut.ts moves ${gate.stable_ref} on its own schedule and floor`);
     return out('gated', sha);
   }
   if (rec.verdict === 'RED') return finishRed(env, c, rec, lines, out);
-  lines.push(`RELEASE: incomplete sha=${sha} run=${run.id} (${rec.detail})${rec.attempts < MAX_RELEASE_ATTEMPTS ? '; the next run re-dispatches it once' : ''}`);
+  lines.push(`RELEASE: incomplete sha=${sha} run=${run.id} (${clean(rec.detail)})${rec.attempts < MAX_RELEASE_ATTEMPTS ? '; the next run re-dispatches it once' : ''}`);
   return out('failed', sha);
 }
 
 function finishRed(env: GateEnv, c: Context, rec: ReleaseRecord, lines: string[], out: (a: GateAction, s: string | null) => GateOut): GateOut {
   bisectRecord(env, c, rec, { dryRun: false }, lines);
   lines.push(`RELEASE: red sha=${rec.sha} first_bad=${rec.bisect?.first_bad ?? 'unknown'} run=${rec.run?.id ?? '-'}`,
-    `RELEASE: hold: crew/scripts/release-cut.ts refuses to move ${c.gate.stable_ref} until a gate on a later commit is green (red: ${rec.red_cases.join(', ')}); land the revert or the fix-forward`);
+    `RELEASE: hold: crew/scripts/release-cut.ts refuses to move ${c.gate.stable_ref} until a gate on a later commit is green (red: ${rec.red_cases.map(clean).join(', ')}); land the revert or the fix-forward`);
   return out('held', rec.sha);
 }
 
@@ -380,7 +382,7 @@ export function bisectRecord(env: GateEnv, c: Context, rec: ReleaseRecord, o: { 
     }) : `git push ${ref} failed: ${pushed.out.slice(0, 120)}`;
     if (failed) { round.run = { id: -1, url: '' }; env.git(['push', '-q', env.remote, '--delete', `refs/heads/${ref}`]); stop('unknown', `round ${b.rounds.length} dispatch failed: ${failed}`); }
   }
-  lines.push(`RELEASE: bisect ${b.state}: ${b.detail} (spent $${b.spent_usd.toFixed(2)} of $${cap.toFixed(2)})`);
+  lines.push(`RELEASE: bisect ${clean(b.state)}: ${clean(b.detail)} (spent $${b.spent_usd.toFixed(2)} of $${cap.toFixed(2)})`);
   if (!o.dryRun) save(env, rec, lines);
 }
 
@@ -413,9 +415,9 @@ export function gateStatus(env: GateEnv, o: { gate: ReleaseGatePolicy | null; la
   const hold = activeHold(c.records, c.isAncestor);
   lines.push(
     `STABLE: ${o.gate.stable_ref} ${c.stable ?? 'absent'} (crew/scripts/release-cut.ts moves it; the gate never does)`,
-    `LAST_GATE: ${last ? `${last.verdict} sha=${last.sha} run=${last.run?.id ?? '-'} at=${last.created_at} cost=${usd(last.cost_usd)}${last.flaky.length ? ` flaky=${last.flaky.join(',')}` : ''}` : 'none'}`,
+    `LAST_GATE: ${last ? `${clean(last.verdict)} sha=${last.sha} run=${last.run?.id ?? '-'} at=${clean(last.created_at)} cost=${usd(last.cost_usd)}${last.flaky.length ? ` flaky=${last.flaky.map(clean).join(',')}` : ''}` : 'none'}`,
     `PENDING: ${pending ?? 'unknown'} commit(s) on ${o.gate.branch} ${short(head)} since ${short(base)}`,
-    `HOLD: ${hold ? `red on ${hold.sha} since ${hold.created_at} (red: ${hold.red_cases.join(', ')}; first_bad=${hold.bisect?.first_bad ?? 'unknown'}, bisect ${hold.bisect?.state ?? 'not run'}); release-cut refuses until a gate on a later commit is green` : 'none'}`,
+    `HOLD: ${hold ? `red on ${hold.sha} since ${clean(hold.created_at)} (red: ${hold.red_cases.map(clean).join(', ')}; first_bad=${hold.bisect?.first_bad ?? 'unknown'}, bisect ${clean(hold.bisect?.state ?? 'not run')}); release-cut refuses until a gate on a later commit is green` : 'none'}`,
   );
   return { action: hold ? 'held' : 'skipped', sha: SHA.test(head) ? head : null, lines };
 }

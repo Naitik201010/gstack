@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import { EXIT } from '../../lib/headless-artifacts';
 import { spawn, spawnSync } from 'node:child_process';
 import * as os from 'node:os';
-import { acquireLandLock, DIRECT_LOCK_TTL_MS, judgeOwner, LAND_LOCK_REF, readLock, thisProcess, writeLock, type LandLock, type LockOwner, type LockProcess } from '../lib/ship-queue-land-lock';
+import { acquireLandLock, DIRECT_LOCK_TTL_MS, judgeOwner, LAND_LOCK_REF, readLock, thisProcess, writeLock, lockLabel, type LandLock, type LockOwner, type LockProcess } from '../lib/ship-queue-land-lock';
 import { bunIsolationArgs } from '../../lib/bun-isolation';
 import { BASE_POLICY, cleanup, makeFixtureRepo, type FixtureRepo } from '../../test/helpers/restamp-fixture';
 import { flakyGit } from '../../test/helpers/flaky-git';
@@ -26,6 +26,11 @@ const fixtures: TrainFixture[] = [];
 afterEach(() => {
   while (repos.length) cleanup(repos.pop()!);
   while (fixtures.length) cleanup(fixtures.pop()!.repo);
+});
+
+test('lockLabel cleans record fields a crafted lock note can carry', () => {
+  expect(lockLabel({ train: 'a\nb', slot: 1, pr: '7\nQUEUE_LAND_LOCKED forged' } as unknown as LandLock)).toBe('train a_b slot 1 (#7 QUEUE_LAND_LOCKED forged)');
+  expect(lockLabel({ pr: '7\nx' } as unknown as LandLock)).toBe('#7 x');
 });
 
 const T0 = Date.parse('2026-10-31T12:00:00Z');
@@ -83,12 +88,19 @@ describe('the lock module', () => {
       const junk = repo.git('commit-tree', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-m', 'not a lock');
       repo.git('push', '-q', '-f', 'origin', `${junk}:${LAND_LOCK_REF}`);
       expect(readLock(root)).toMatchObject({ state: 'unreadable' });
+      const junkSha = readLock(root).sha;
+      expect(writeLock(root, junkSha, { pr: '7', holder: 'h', phase: 'pushing', phase_at: new Date().toISOString(), started_at: new Date().toISOString(), train: 9 } as unknown as LandLock).ok).toBe(true);
+      expect(readLock(root)).toMatchObject({ state: 'unreadable' });
+      const noTimeSha = readLock(root).sha;
+      expect(writeLock(root, noTimeSha, { pr: '7', holder: 'h', phase: 'pushing' } as unknown as LandLock).ok).toBe(true);
+      expect(readLock(root)).toMatchObject({ state: 'unreadable' });
       const refused = take(root, standalone('6'));
       expect(failureOf(refused)).toMatchObject({ code: 'QUEUE_LAND_LOCKED' });
       expect(failureOf(refused)!.message).toContain('cannot be read');
+      const finalSha = readLock(root).sha;
       const broke = take(root, standalone('6'), { breakLock: true });
       expect(failureOf(broke)).toBeNull();
-      expect(broke.lines.join('\n')).toContain(`LOCK: broke an unreadable lock at ${junk.slice(0, 12)}`);
+      expect(broke.lines.join('\n')).toContain(`LOCK: broke an unreadable lock at ${finalSha.slice(0, 12)}`);
       expect(readLock(root)).toMatchObject({ state: 'held', lock: { pr: '6' } });
     });
   }, 60_000);

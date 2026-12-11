@@ -1619,6 +1619,14 @@ describe("concurrent VERSION fetches (W2-A3)", () => {
   }, 30_000);
 });
 
+describe("unusable --base refuses with exit 2", () => {
+  test("a dash-leading base never reaches git log", () => {
+    const proc = Bun.spawnSync(["bun", "run", join(import.meta.dir, "..", "bin", "gstack-next-version"), "--base", "-evil", "--bump", "patch"], { cwd: tmpdir(), timeout: 30_000 });
+    expect(proc.exitCode).toBe(2);
+    expect(proc.stderr.toString()).toContain("usable branch name");
+  });
+});
+
 describe("sibling scan finds git worktrees outside the workspace_root layout (#4196)", () => {
   const NEXTVER = join(import.meta.dir, "..", "bin", "gstack-next-version");
 

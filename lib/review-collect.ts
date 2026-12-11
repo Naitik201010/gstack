@@ -8,6 +8,7 @@
  * the caller adds the gate-scan result.
  */
 import { spawnSync } from './spawn-sync';
+import { shellArg } from './run-evidence';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DIFF_LINE_CHUNK_BYTES, gitDiffLines } from './diff-parts';
@@ -64,8 +65,8 @@ function gitUntil(root: string, args: string[], deadline: number): { status: num
   return { status, out: r.stdout ?? '', err: (r.stderr ?? '').trim() || ((r.error as NodeJS.ErrnoException | undefined)?.code ?? ''), timedOut: status === null && Date.now() >= deadline };
 }
 const scratch = (p: string) => p.startsWith('.gstack/tmp/');
-const oneLine = (s: string) => s.replace(/[\0-\x1f]+/g, ' ').trim().slice(0, 200);
-const unavailable = (input: string, detail: string): RegistryInfo => ({ sha: null, outputs: [], error: { code: 'registry_unavailable', detail: oneLine(detail), input, repair: 'fetch the base branch (git fetch origin <base>) so its commit and registry resolve' } });
+const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ').trim().slice(0, 200);
+const unavailable = (input: string, detail: string): RegistryInfo => ({ sha: null, outputs: [], error: { code: 'registry_unavailable', detail: oneLine(detail), input: oneLine(input), repair: 'fetch the base branch (git fetch origin <base>) so its commit and registry resolve' } });
 
 /** The registry as committed at `sha`: outputs of entries with a command (a `command: null` entry never excludes); a missing file is an empty registry. */
 export function loadRegistryAt(root: string, sha: string): RegistryInfo {
@@ -644,7 +645,7 @@ export function collectCommit(root: string, baseSha: string, headSha: string, op
   const registry = loadRegistryAt(root, baseSha);
   const mb = git(root, ['merge-base', baseSha, headSha]);
   if (!mb.ok) {
-    errors.push({ code: 'numstat_failed', detail: oneLine(mb.err || 'no merge base'), input: `git merge-base ${baseSha} ${headSha}`, repair: 'check that both commits exist locally (git fetch origin <base>) and rerun' });
+    errors.push({ code: 'numstat_failed', detail: oneLine(mb.err || 'no merge base'), input: `git merge-base ${shellArg(baseSha)} ${shellArg(headSha)}`, repair: 'check that both commits exist locally (git fetch origin <base>) and rerun' });
     return result({ perPath: [], deleted: [], stampOnly: [], created: [], added: {}, removed: {} }, { root: [], registry, errors, mergeBase: null, untracked: [], consumed: 'all' });
   }
   const mergeBase = mb.out.trim();
@@ -674,7 +675,7 @@ export function collectLive(root: string, base: string, opts: CollectOptions = {
   const registry = loadRegistryAt(root, ref);
   const mb = git(root, ['merge-base', ref, 'HEAD']);
   if (!mb.ok) {
-    errors.push({ code: 'numstat_failed', detail: oneLine(mb.err || `no merge base with ${ref}`), input: `git merge-base ${ref} HEAD`, repair: `fetch the base first (git fetch origin ${base})` });
+    errors.push({ code: 'numstat_failed', detail: oneLine(mb.err || `no merge base with ${ref}`), input: `git merge-base ${shellArg(ref)} HEAD`, repair: `fetch the base first (git fetch origin ${shellArg(base)})` });
     return { ...result({ perPath: [], deleted: [], stampOnly: [], created: [], added: {}, removed: {} }, { root, registry, errors, mergeBase: null, untracked: [], consumed: 'all' }), base: resolved };
   }
   const mergeBase = mb.out.trim();

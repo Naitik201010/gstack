@@ -13,9 +13,8 @@
  * ship-policy, lib/restamp.ts, lib/tree-receipt.ts, lib/ship-receipt.ts.
  */
 import { spawnSync } from './spawn-sync';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { defaultBaseBranch, noDefaultBaseLine } from './default-base';
+import * as fs from 'node:fs'; import * as path from 'node:path';
+import { defaultBaseBranch, noDefaultBaseLine, usableBase, shellArg, CHECK_NAME, WORKFLOW_FILE_64 as WORKFLOW_FILE } from './default-base';
 import { RELEASE_GATE_EXPLANATION, releaseGateErrors, type ReleaseGatePolicy } from './release-gate-policy';
 import { LAND_EXPLANATION, LAND_KEYS, landPolicyErrors, type LandPolicy } from './land-merged-checks';
 import { DOCS_ONLY_KEYS, docsOnlyPolicyErrors, unknownKeyWarnings, type DocsOnlyPolicy, type PolicyWarning } from './ship-policy-docs-only';
@@ -357,9 +356,9 @@ function migrationErrors(value: unknown, out: PolicyError[]): void {
 }
 
 const TRAIN_FIELDS: Record<Exclude<keyof TrainPolicy, 'gates' | 'land'>, (v: unknown) => string | null> = {
-  gate_workflow: v => (typeof v === 'string' && /^[A-Za-z0-9_.-]{1,64}\.ya?ml$/.test(v) ? null : 'must be a workflow file name such as evals.yml'),
-  free_workflow: v => (typeof v === 'string' && /^[A-Za-z0-9_.-]{1,64}\.ya?ml$/.test(v) ? null : 'must be a workflow file name such as free-tests.yml'),
-  full_gate_check: v => (typeof v === 'string' && /^[A-Za-z0-9_./-]{1,64}$/.test(v) ? null : 'must be a check-run name ([A-Za-z0-9_./-]{1,64})'),
+  gate_workflow: v => (typeof v === 'string' && WORKFLOW_FILE.test(v) ? null : 'must be a workflow file name such as evals.yml'),
+  free_workflow: v => (typeof v === 'string' && WORKFLOW_FILE.test(v) ? null : 'must be a workflow file name such as free-tests.yml'),
+  full_gate_check: v => (typeof v === 'string' && v.length <= 64 && CHECK_NAME.test(v) ? null : 'must be a check-run name (1-64 characters, no controls)'),
   record_artifact: v => (typeof v === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(v) ? null : 'must be an artifact name ([A-Za-z0-9_.-]{1,64})'),
   max_size: v => (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 6 ? null : 'must be an integer from 1 to 6'),
   fill_hours: v => (typeof v === 'number' && v > 0 && v <= 24 ? null : 'must be a number of hours above 0 and at most 24'),
@@ -367,8 +366,6 @@ const TRAIN_FIELDS: Record<Exclude<keyof TrainPolicy, 'gates' | 'land'>, (v: unk
   trial_reservation_usd: v => (typeof v === 'number' && v > 0 && v <= 100 ? null : 'must be dollars above 0 and at most 100'),
 };
 
-const WORKFLOW_FILE = /^[A-Za-z0-9_.-]{1,64}\.ya?ml$/;
-const CHECK_NAME = /^[^\n]{1,100}$/;
 const GENERIC_TRAIN_KEYS = ['gates', 'land', 'max_size', 'fill_hours'];
 
 /** Whether a raw train block uses the generic keys (gates or land), which need TRAIN_GATES_KEY_VERSION. */
@@ -383,10 +380,11 @@ function nameList(at: string, v: unknown, max: number, item: RegExp, out: Policy
   }
   return true;
 }
+const REQUIRED_JOB = new RegExp(`^${WORKFLOW_FILE.source.replace(/^\^/, '').replace(/\$$/, '')}/${CHECK_NAME.source.replace(/^\^/, '').replace(/\$$/, '')}$`);
 
 function workflowsGateErrors(o: Record<string, unknown>, at: string, out: PolicyError[]): void {
   const wfs = nameList(`${at}.workflows`, o.workflows, 8, WORKFLOW_FILE, out, 'workflow file names such as ci.yml') ? o.workflows as string[] : [];
-  if (nameList(`${at}.required_jobs`, o.required_jobs, 64, /^[A-Za-z0-9_.-]{1,64}\.ya?ml\/[^\n]{1,100}$/, out, '<workflow file>/<job name> entries')) {
+  if (nameList(`${at}.required_jobs`, o.required_jobs, 64, REQUIRED_JOB, out, '<workflow file>/<job name> entries')) {
     for (const job of o.required_jobs as string[]) {
       const wf = job.slice(0, job.indexOf('/'));
       if (wfs.length && !wfs.includes(wf)) out.push({ code: 'POLICY_INVALID', path: `${at}.required_jobs`, message: `${JSON.stringify(job)} names ${wf}, which is not in workflows` });
@@ -629,7 +627,7 @@ function fragmentsErrors(raw: unknown, errors: PolicyError[]): void {
   const d = raw as Record<string, unknown> | null;
   if (!d || typeof d !== 'object' || Array.isArray(d)) { errors.push({ code: 'POLICY_INVALID', path: 'changelog_fragments', message: 'must be { dir, required_checks? } or null' }); return; }
   const rc = d.required_checks;
-  if (rc !== undefined && (!Array.isArray(rc) || rc.length > 50 || new Set(rc).size !== rc.length || rc.some(n => typeof n !== 'string' || !/^[^\n]{1,100}$/.test(n)))) errors.push({ code: 'POLICY_INVALID', path: 'changelog_fragments.required_checks', message: `${JSON.stringify(rc)} must be up to 50 distinct check names of 1-100 characters` });
+  if (rc !== undefined && (!Array.isArray(rc) || rc.length > 50 || new Set(rc).size !== rc.length || rc.some(n => typeof n !== 'string' || !CHECK_NAME.test(n)))) errors.push({ code: 'POLICY_INVALID', path: 'changelog_fragments.required_checks', message: `${JSON.stringify(rc)} must be up to 50 distinct check names of 1-100 characters` });
   for (const k of Object.keys(d)) if (k !== 'dir' && k !== 'required_checks') errors.push({ code: 'POLICY_INVALID', path: `changelog_fragments.${k}`, message: 'unknown key' });
   const why = typeof d.dir === 'string' ? containedRelative(d.dir) ?? (/[*?[\]{}]/.test(d.dir) || d.dir.replace(/\/+$/, '') === '.' ? 'must be one directory, not a glob or the repository root' : null) : 'must be a string';
   if (why) errors.push({ code: 'POLICY_CONTAINMENT', path: 'changelog_fragments.dir', message: `${JSON.stringify(d.dir)} ${why}` });
@@ -672,7 +670,9 @@ function git(repoRoot: string, args: string[]): { ok: boolean; out: string; err:
  * reader of origin/<base> refuses; when origin/HEAD named the checked-out branch, stderr says why.
  */
 export function resolveBaseBranch(repoRoot: string, explicit?: string): string {
-  if (explicit && explicit.trim()) return explicit.trim().replace(/^origin\//, '');
+  const explicitBase = explicit?.trim().replace(/^origin\//, '');
+  if (explicitBase && usableBase(explicitBase)) return explicitBase;
+  if (explicit !== undefined && explicit !== '') throw new Error(`unusable --base ${JSON.stringify(explicit)}: is not a usable branch name (git check-ref-format refuses it)`);
   const found = defaultBaseBranch(repoRoot);
   if (!found.branch && found.skipped) process.stderr.write(`gstack: ${noDefaultBaseLine(found.skipped)}\n`);
   return found.branch ?? 'main';
@@ -696,9 +696,9 @@ export function finish(rawText: string | null, source: PolicySource): LoadedPoli
  * UNAVAILABLE); the caller must never fall back to the working tree silently.
  */
 export function loadPolicyFromBase(repoRoot: string, base: string): PolicyLoad {
-  const ref = `origin/${base.replace(/^origin\//, '')}`;
+  const ref = `origin/${base}`;
   const sha = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-  if (!sha.ok || !sha.out) return { unavailable: true, base: base.replace(/^origin\//, ''), detail: `${ref} is not a resolvable commit` };
+  if (!sha.ok || !sha.out) return { unavailable: true, base, detail: `${ref} is not a resolvable commit` };
   const source: PolicySource = { kind: 'base', ref, sha: sha.out, label: `${ref}@${sha.out.slice(0, 12)}:${SHIP_POLICY_PATH}` };
   const exists = git(repoRoot, ['cat-file', '-e', `${sha.out}:${SHIP_POLICY_PATH}`]);
   if (!exists.ok) return finish(null, { ...source, kind: 'none', label: `${ref}@${sha.out.slice(0, 12)} (no ${SHIP_POLICY_PATH})` });
@@ -717,7 +717,7 @@ export function loadPolicyFromHead(repoRoot: string): LoadedPolicy {
 /** The one POLICY_SOURCE_UNAVAILABLE line, with the base branch substituted into the fix clause. */
 export function policyUnavailableLine(context: string, base: string, detail: string): string {
   const row = RESULT_CODES.POLICY_SOURCE_UNAVAILABLE;
-  return `${context}: ${row.summary} (${detail}); fix: ${row.fix.replace('<base>', base)} (POLICY_SOURCE_UNAVAILABLE)`;
+  return `${context}: ${row.summary} (${detail}); fix: ${row.fix.replace('<base>', () => shellArg(base))} (POLICY_SOURCE_UNAVAILABLE)`;
 }
 
 export function isUnavailable(load: PolicyLoad): load is { unavailable: true; base: string; detail: string } {
@@ -757,12 +757,12 @@ export function shipConsequences(policy: ShipPolicy, base: string): string[] {
   if (policy.history === 'merge-only') out.push('history merge-only: never rebase, squash or force-push this branch; `gstack-ship-policy check-history --plan <merge|squash|rebase>` refuses a rewrite plan (HISTORY_POLICY_VIOLATION)');
   if (policy.history === 'no-rewrite') out.push('history no-rewrite: never rebase or force-push this branch (merge the base in instead); land squashes it into one commit titled with the PR title; `gstack-ship-policy check-history --plan <merge|squash|rebase>` refuses a rebase plan (HISTORY_POLICY_VIOLATION)');
   if (policy.queue_mode === 'stamp-at-merge') {
-    out.push(`queue_mode stamp-at-merge: Step 12 items 1-4 are replaced by \`gstack-restamp --next --base ${base} --pr <pr-number> --expect-base <base-sha>\` when this PR is next in the queue (\`--after <predecessor-pr>\` gates ahead in a throwaway worktree when it is not); follow its next: line; claims are ignored`);
+    out.push(`queue_mode stamp-at-merge: Step 12 items 1-4 are replaced by \`gstack-restamp --next --base ${shellArg(base)} --pr <pr-number> --expect-base <base-sha>\` when this PR is next in the queue (\`--after <predecessor-pr>\` gates ahead in a throwaway worktree when it is not); follow its next: line; claims are ignored`);
     out.push(`shared merge queue: when a coordinator runs the queue, \`gstack-ship-queue ready --pr <n>\`, \`gate-ahead --after <pr> --pr <n>\` and \`stamp --pr <n> --version <X> --expect-gated <sha> --expect-base <sha>\` replace the calls above; stamp only when your slot is called, send the READY block and the QUEUE_STAMP: line; the coordinator runs \`gstack-ship-queue verify\` (docs/ship-policy.md#run-a-shared-merge-queue)${policy.gate_command ? `; gate command: \`${policy.gate_command}\`` : ''}`);
     out.push('gate-ahead: with .gstack/tmp/gate-ahead.json present, Step 16 reuses only the lanes `gstack-tree-receipt --from .gstack/tmp/gate-ahead.json --predecessor-pr <pr> --bundle <bundle> --json > .gstack/tmp/tree-receipt.json` marks reusable; stamp-sensitive and not-eligible lanes run live; `--force-gate <reason>` is the coordinator\'s call');
   } else out.push('queue_mode claim-at-open: Step 12 runs as written (claims through gstack-next-version)');
   const frag = policy.changelog_fragments?.dir.replace(/\/+$/, '');
-  if (frag) out.push(`changelog_fragments ${frag}: Step 12 writes no version and Step 13 writes the entry as ${frag}/<branch-slug>.md (the entry text only, no heading; \`bump: minor\` or \`bump: major\` front matter only when the change warrants more than the policy bump), never an [Unreleased] section; lint it with \`gstack-prose-lint ${frag}/<branch-slug>.md --gate\`; \`gstack-ship-queue land\` assigns the version at merge (docs/ship-policy.md#changelog-fragments)`);
+  if (frag) out.push(`changelog_fragments ${frag}: Step 12 writes no version and Step 13 writes the entry as ${frag}/<branch-slug>.md (the entry text only, no heading; \`bump: minor\` or \`bump: major\` front matter only when the change warrants more than the policy bump), never an [Unreleased] section; lint it with \`gstack-prose-lint ${shellArg(`${frag}/<branch-slug>.md`)} --gate\`; \`gstack-ship-queue land\` assigns the version at merge (docs/ship-policy.md#changelog-fragments)`);
   out.push(policy.bump === 'patch' ? 'bump patch: Step 12 never asks for MINOR or MAJOR; PATCH or MICRO by size'
     : policy.bump === 'never' ? 'bump never: Step 12 keeps VERSION (no write, no question) and refuses --bump; the release process bumps outside /ship'
     : 'bump ask: Step 12 asks for MINOR and MAJOR as written; in a session no person answers, a bump waits for the owner\'s words (--answer)');

@@ -132,6 +132,16 @@ describe('gstack-doctor --check', () => {
     expect(r.required).toContain('claude');
     expect(r.rows.claude.status).toBe('FAIL');
     expect(r.rows.claude.rest).toContain(`fix: cd ${bashPath(f.root)} && ./setup --host claude --no-prefix`);
+    // Value: protects=doctor fix strings quote a space-bearing checkout path (printf %q) and refuse a dash-leading --revision;
+    //   fails_when=a fix line prints the bare spaced path or a dash revision reaches git checkout; why_new=the %q sweep shipped identity-only coverage; seam=empty-installs row on a spaced fixture root; no_claim=the loader bin's own hints
+    const spaced = makeFixture('gstack doctor-');
+    write(path.join(spaced.state, 'installs.tsv'), '');
+    const sr = row(spaced, []);
+    expect(sr.rows.claude.status).toBe('FAIL');
+    expect(sr.rows.claude.rest).toContain(`fix: cd ${bashPath(spaced.root)} && ./setup --host claude --no-prefix`);
+    const dashRev = row(spaced, ['--revision', '-x']);
+    expect(dashRev.rows.revision.status).toBe('FAIL');
+    expect(dashRev.rows.revision.rest).toContain("starts with '-'");
     expect(r.trailer).toBe('gstack: fail claude');
     expect(JSON.parse(doctor(f, ['--json']).out).for).toBe('installed-hosts:none(claude required)');
   });

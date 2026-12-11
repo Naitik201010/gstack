@@ -19,6 +19,7 @@
  * conflict is QUEUE_SCREEN_STALE_REF.
  */
 import { randomBytes } from 'node:crypto';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
 import { DISPATCH_INPUTS, awaitNonceRun, dedupeKey, dispatchWorkflow, findDuplicateRun, listDispatchRuns, makeNonce, type WorkflowDispatch } from '../../scripts/eval-bg';
 import { EXIT } from '../../lib/headless-artifacts';
 import type { TrainGate } from '../../lib/ship-policy';
@@ -26,6 +27,7 @@ import { ready, type QueueContext } from '../../lib/ship-queue';
 import { classifyTrainHead } from './version-gate-train';
 import { git } from './ship-queue-gate';
 import { dispatchCi } from './ship-queue-dispatch-ci';
+import { shellArg } from '../../lib/run-evidence';
 import { recordVerdict, screenVerdict, verdictLines, type ScreenOutcome } from './ship-queue-screen';
 import { execFor, prInfo, repoSlug } from './ship-queue-train-github';
 import { bindTrainReceipt } from './ship-queue-train-gate';
@@ -119,7 +121,7 @@ export const screenBranch = (pr: string, head: string) => `screen/${pr}-${head.s
 function screenMerge(env: TrainEnv, o: ReadyOptions, head: string, baseSha: string): { mergeSha: string; branch?: string; line: string } | TrainOut {
   const { ctx } = env;
   const ls = git(ctx.repoRoot, ['ls-remote', env.remote, `refs/pull/${o.pr}/merge`]);
-  if (!ls.ok) return outRefused({ code: 'QUEUE_SCREEN_STALE_REF', message: `could not list ${env.remote}'s refs: ${(ls.err || ls.out).trim().replace(/\s+/g, ' ').slice(0, 200) || 'git ls-remote failed'}` }, [], `check the remote, then ${Q} ready --pr ${o.pr} --screen`, 'none');
+  if (!ls.ok) return outRefused({ code: 'QUEUE_SCREEN_STALE_REF', message: `could not list ${env.remote}'s refs: ${(ls.err || ls.out).trim().replace(/\s+/g, ' ').slice(0, 200) || 'git ls-remote failed'}` }, [], `check the remote, then ${Q} ready --pr ${shellArg(o.pr)} --screen`, 'none');
   const github = ls.out.split(/\s/)[0] ?? '';
   let lag = `${env.remote} has no refs/pull/${o.pr}/merge`;
   if (/^[0-9a-f]{40,64}$/.test(github)) {
@@ -133,14 +135,14 @@ function screenMerge(env: TrainEnv, o: ReadyOptions, head: string, baseSha: stri
   }
   const m = mergeCommit(ctx.repoRoot, baseSha, head, env.policy.policy, `screen #${o.pr}: merge ${head.slice(0, 12)} onto ${ctx.base} ${baseSha.slice(0, 12)}`);
   if ('conflicts' in m) {
-    return outRefused({ code: 'QUEUE_SCREEN_STALE_REF', message: `#${o.pr} conflicts with ${ctx.base}@${baseSha.slice(0, 12)} beyond the CHANGELOG and the stamp files (${m.conflicts.join(', ')}); GitHub's merge ref lags too (${lag})` }, [],
-      `resolve the conflict with ${ctx.base}, push, run /gstack-ship, then ${Q} ready --pr ${o.pr} --screen`, 'none');
+    return outRefused({ code: 'QUEUE_SCREEN_STALE_REF', message: `#${o.pr} conflicts with ${ctx.base}@${baseSha.slice(0, 12)} beyond the CHANGELOG and the stamp files (${m.conflicts.map(clean).join(', ')}); GitHub's merge ref lags too (${clean(lag)})` }, [],
+      `resolve the conflict with ${ctx.base}, push, run /gstack-ship, then ${Q} ready --pr ${shellArg(o.pr)} --screen`, 'none');
   }
   const branch = screenBranch(o.pr, head);
   const line = `SCREEN_MERGE: scratch merge ${m.commit.slice(0, 12)} of #${o.pr}@${head.slice(0, 12)} onto ${ctx.base}@${baseSha.slice(0, 12)} (${lag})`;
   if (o.dryRun) return { mergeSha: m.commit, branch, line: `${line}; would push ${branch} (dry run)` };
   const p = git(ctx.repoRoot, ['push', '-q', '-f', env.remote, `${m.commit}:refs/heads/${branch}`]);
-  if (!p.ok) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: `could not push the screen's scratch merge as ${branch}: ${p.err.trim().replace(/\s+/g, ' ').slice(0, 200)}` }, [line], `check the remote, then ${Q} ready --pr ${o.pr} --screen`, 'none');
+  if (!p.ok) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: `could not push the screen's scratch merge as ${branch}: ${p.err.trim().replace(/\s+/g, ' ').slice(0, 200)}` }, [line], `check the remote, then ${Q} ready --pr ${shellArg(o.pr)} --screen`, 'none');
   return { mergeSha: m.commit, branch, line: `${line}; pushed ${branch}` };
 }
 
@@ -153,9 +155,9 @@ async function dispatchScreen(env: TrainEnv, o: ReadyOptions, slug: string | nul
     [DISPATCH_INPUTS.evalsAll]: 'false', [DISPATCH_INPUTS.expectedSha]: mergeSha, [DISPATCH_INPUTS.nonce]: nonce, [DISPATCH_INPUTS.baseRef]: env.ctx.base,
     [DISPATCH_INPUTS.baseSha]: baseSha, [DISPATCH_INPUTS.screenPr]: o.pr, [DISPATCH_INPUTS.screenMergeSha]: mergeSha, [DISPATCH_INPUTS.screenPolicy]: policy,
   } };
-  const inputs = Object.entries(dispatch.inputs).map(([k, v]) => `${k}=${v}`).join(' ');
-  if (o.dryRun) return { choice: { choice: 'screen', policy, nonce, run: null, merge_sha: mergeSha }, lines: [`SCREEN_DISPATCH: ${dispatch.workflow} --ref ${env.ctx.base} ${inputs} (dry run: not dispatched)`] };
-  if (!slug) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, [], `${Q} ready --pr ${o.pr} --screen`, 'none');
+  const inputs = Object.entries(dispatch.inputs).map(([k, v]) => shellArg(`${k}=${v}`)).join(' ');
+  if (o.dryRun) return { choice: { choice: 'screen', policy, nonce, run: null, merge_sha: mergeSha }, lines: [`SCREEN_DISPATCH: ${shellArg(dispatch.workflow)} --ref ${shellArg(env.ctx.base)} ${inputs} (dry run: not dispatched)`] };
+  if (!slug) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, [], `${Q} ready --pr ${shellArg(o.pr)} --screen`, 'none');
   const exec = execFor(env.ctx);
   const existing = findDuplicateRun(listDispatchRuns(dispatch.workflow, exec, slug) ?? [], dedupeKey('pr', mergeSha, baseSha, scope));
   const prior: ScreenOutcome | null = existing ? screenVerdict(env.ctx, slug, existing.databaseId) : null;
@@ -163,16 +165,16 @@ async function dispatchScreen(env: TrainEnv, o: ReadyOptions, slug: string | nul
     const choice: ScreenChoice = { choice: 'screen', policy, nonce: /eval-bg (\S+?)\]/.exec(existing.displayTitle)?.[1] ?? nonce, run: existing.databaseId, merge_sha: mergeSha };
     recordVerdict(choice, prior);
     const lines = verdictLines(o.pr, existing.databaseId, prior);
-    if (prior.kind === 'red') return outRefused({ code: 'QUEUE_SCREEN_RED', message: `the screen of #${o.pr} at merge ${mergeSha.slice(0, 12)} (run ${existing.databaseId}) is RED on ${prior.red.join(', ') || 'its gate binding'}; a red screen is not re-dispatched at the same merge SHA` },
-      lines, `repair, push a new head, run /gstack-ship, then ${Q} ready --pr ${o.pr} --screen`, 'none');
+    if (prior.kind === 'red') return outRefused({ code: 'QUEUE_SCREEN_RED', message: `the screen of #${o.pr} at merge ${mergeSha.slice(0, 12)} (run ${existing.databaseId}) is RED on ${prior.red.map(clean).join(', ') || 'its gate binding'}; a red screen is not re-dispatched at the same merge SHA` },
+      lines, `repair, push a new head, run /gstack-ship, then ${Q} ready --pr ${shellArg(o.pr)} --screen`, 'none');
     if (prior.kind !== 'not-run' && prior.kind !== 'incomplete') {
       return { choice, lines: [...lines, `SCREEN_DISPATCH: following run ${existing.databaseId} (same merge SHA, base and policy; no duplicate)`] };
     }
   }
-  const notFollowing = existing && prior ? ` (not following ${prior.detail}: a screen that ${prior.kind === 'not-run' ? 'planned nothing' : 'bound no verdict'} is not a screen)` : '';
+  const notFollowing = existing && prior ? ` (not following ${clean(prior.detail)}: a screen that ${prior.kind === 'not-run' ? 'planned nothing' : 'bound no verdict'} is not a screen)` : '';
   const found = dispatchWorkflow(dispatch, env.ctx.base, exec, slug) ? await awaitNonceRun(dispatch.workflow, nonce, exec, slug) : null;
-  if (!found) return outPending({ code: 'QUEUE_TRAIN_DISPATCH_UNKNOWN', message: `no ${dispatch.workflow} run named ${nonce} appeared after the screen dispatch` }, [], `${Q} ready --pr ${o.pr} --screen${o.broad ? ' --broad' : ''} (adopts the run by its key once it appears)`, 'none');
-  return { choice: { choice: 'screen', policy, nonce, run: found.databaseId, merge_sha: mergeSha }, lines: [`SCREEN_DISPATCH: ${dispatch.workflow} run ${found.databaseId} ${found.url} nonce ${nonce}${notFollowing}`] };
+  if (!found) return outPending({ code: 'QUEUE_TRAIN_DISPATCH_UNKNOWN', message: `no ${dispatch.workflow} run named ${nonce} appeared after the screen dispatch` }, [], `${Q} ready --pr ${shellArg(o.pr)} --screen${o.broad ? ' --broad' : ''} (adopts the run by its key once it appears)`, 'none');
+  return { choice: { choice: 'screen', policy, nonce, run: found.databaseId, merge_sha: mergeSha }, lines: [`SCREEN_DISPATCH: ${shellArg(dispatch.workflow)} run ${found.databaseId} ${found.url} nonce ${nonce}${notFollowing}`] };
 }
 
 /**
@@ -212,10 +214,10 @@ function conditionalReady(env: TrainEnv, o: ReadyOptions, lines: string[]): Trai
   if ('error' in info) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: info.error }, lines, 'none', 'none');
   if (info.headRefOid !== head) return outRefused({ code: 'QUEUE_NOT_READY', message: `HEAD ${head.slice(0, 12)} is not PR #${o.pr}'s pushed head ${info.headRefOid.slice(0, 12)}` }, lines, 'push, then ready again', 'none');
   const red = extractReceipt(info.body).receipt?.base_red;
-  const again = `gstack-base-red classify on the current base, /gstack-ship, then ${Q} ready --pr ${o.pr} --no-screen --base-red --fixer ${o.baseRed!.fixer}`;
-  if (!red) return outRefused({ code: 'SHIP_BASE_RED_FIXER', message: `#${o.pr}'s receipt carries no base_red condition; ready --base-red is only for a paused /ship` }, lines, `${Q} ready --pr ${o.pr} --no-screen`, 'none');
-  if (red.base !== baseSha) return outRefused({ code: 'SHIP_BASE_RED_FIXER', message: `the condition was classified at ${red.base.slice(0, 12)} and ${ctx.base} is now ${baseSha.slice(0, 12)}; a base move reclassifies, never trusts` }, lines, again, 'none');
-  if (!(Date.parse(red.expires_at) >= Date.parse(nowIso()))) return outRefused({ code: 'BASE_RED_PAUSE_EXPIRED', message: `the condition expired at ${red.expires_at}` }, lines, again, 'none');
+  const again = `gstack-base-red classify on the current base, /gstack-ship, then ${Q} ready --pr ${shellArg(o.pr)} --no-screen --base-red --fixer ${shellArg(o.baseRed!.fixer ?? '')}`;
+  if (!red) return outRefused({ code: 'SHIP_BASE_RED_FIXER', message: `#${o.pr}'s receipt carries no base_red condition; ready --base-red is only for a paused /ship` }, lines, `${Q} ready --pr ${shellArg(o.pr)} --no-screen`, 'none');
+  if (red.base !== baseSha) return outRefused({ code: 'SHIP_BASE_RED_FIXER', message: `the condition was classified at ${clean(red.base.slice(0, 12))} and ${ctx.base} is now ${baseSha.slice(0, 12)}; a base move reclassifies, never trusts` }, lines, again, 'none');
+  if (!(Date.parse(red.expires_at) >= Date.parse(nowIso()))) return outRefused({ code: 'BASE_RED_PAUSE_EXPIRED', message: `the condition expired at ${clean(red.expires_at)}` }, lines, again, 'none');
   const shipped = bindTrainReceipt(ctx.repoRoot, `refs/remotes/${env.remote}/${ctx.base}`, info.body, o.pr, [head], true);
   lines.push(shipped.line, ...(shipped.depthLine ? [shipped.depthLine] : []));
   if (!shipped.ok) return outRefused({ code: shipped.code, message: shipped.message }, lines, `run /gstack-ship on ${head.slice(0, 12)}, then ready again`, 'none');
@@ -225,11 +227,11 @@ function conditionalReady(env: TrainEnv, o: ReadyOptions, lines: string[]): Trai
   const base_red = { cases: red.cases, fixer: o.baseRed!.fixer!, base: red.base, expires_at: red.expires_at };
   const receipt: ReadyReceipt = { schema: 1, kind: 'ready', repo_key: env.repo.key, pr: o.pr, head, base_sha: baseSha, ready_at: now, screen: { choice: 'no-screen', policy: null, nonce: null, run: null, merge_sha: null }, updated_at: now, base_red, ...(plan.record ? { plan: plan.record } : {}) };
   lines.unshift(`READY #${o.pr} ${head} CONDITIONAL`, 'screen: no-screen');
-  lines.push(`BASE_RED: ${red.cases.join(', ')} base=${red.base.slice(0, 12)} fixer=#${base_red.fixer} expires=${red.expires_at} (CI and the pregate ran on the broken base; the train gates every prefix and lands this PR only through an update commit with green checks)`);
-  if (o.dryRun) return outOk([...lines, 'DRY-RUN: no READY receipt written'], `${Q} ready --pr ${o.pr} --no-screen --base-red --fixer ${base_red.fixer}`, 'none');
-  const refused = recordReceipt(env, receipt, lines, `${Q} ready --pr ${o.pr} --no-screen --base-red --fixer ${base_red.fixer}`);
+  lines.push(`BASE_RED: ${red.cases.map(clean).join(', ')} base=${clean(red.base.slice(0, 12))} fixer=#${clean(String(base_red.fixer))} expires=${clean(red.expires_at)} (CI and the pregate ran on the broken base; the train gates every prefix and lands this PR only through an update commit with green checks)`);
+  if (o.dryRun) return outOk([...lines, 'DRY-RUN: no READY receipt written'], `${Q} ready --pr ${shellArg(o.pr)} --no-screen --base-red --fixer ${shellArg(base_red.fixer)}`, 'none');
+  const refused = recordReceipt(env, receipt, lines, `${Q} ready --pr ${shellArg(o.pr)} --no-screen --base-red --fixer ${shellArg(base_red.fixer)}`);
   if (refused) return refused;
-  return outOk(lines, `send the READY block; the coordinator builds the train with fixer #${base_red.fixer} at slot 1: ${Q} train build --prs ${base_red.fixer}@<sha>,${o.pr}@${head}`, readyPath(env.repo.key, o.pr, head));
+  return outOk(lines, `send the READY block; the coordinator builds the train with fixer #${base_red.fixer} at slot 1: ${Q} train build --prs ${shellArg(`${base_red.fixer}@<sha>,${o.pr}@${head}`)}`, readyPath(env.repo.key, o.pr, head));
 }
 
 /** Keys in --fixes-base-red that no configured train gate can ever emit at T0 (exact set matching still runs at T0). */
@@ -250,8 +252,8 @@ export async function trainReady(ctx: QueueContext, o: ReadyOptions): Promise<Tr
   if ('code' in env) return outRefused(o.baseRed || o.fixesBaseRed ? { code: 'QUEUE_BASE_RED_NO_TRAIN', message: `${env.message}; a base-red READY needs a train with gates` } : env, [], 'none', 'none');
   if (fetchErr) return outRefused({ code: 'POLICY_SOURCE_UNAVAILABLE', message: fetchErr }, [], 'none', 'none');
   if ((o.baseRed || o.fixesBaseRed) && !env.train.gates) return outRefused({ code: 'QUEUE_BASE_RED_NO_TRAIN', message: 'the base policy\'s train is the gstack-evals kind, which gates only its tip; a base-red READY needs a train with gates' }, [], 'none', 'none');
-  if (o.baseRed && !o.baseRed.fixer) return outRefused({ code: 'SHIP_BASE_RED_FIXER', message: 'ready --base-red names no fixer: a conditional READY needs the PR whose merge fixes its cases' }, [], `${Q} ready --pr ${o.pr} --no-screen --base-red --fixer <pr>`, 'none');
-  if (env.train.gates && o.screen === 'screen') return outRefused({ code: 'READY_SCREEN_CHOICE_REQUIRED', message: 'a train with gates has no paid screen; every prefix is gated at build' }, [], `${Q} ready --pr ${o.pr} --no-screen`, 'none');
+  if (o.baseRed && !o.baseRed.fixer) return outRefused({ code: 'SHIP_BASE_RED_FIXER', message: 'ready --base-red names no fixer: a conditional READY needs the PR whose merge fixes its cases' }, [], `${Q} ready --pr ${shellArg(o.pr)} --no-screen --base-red --fixer <pr>`, 'none');
+  if (env.train.gates && o.screen === 'screen') return outRefused({ code: 'READY_SCREEN_CHOICE_REQUIRED', message: 'a train with gates has no paid screen; every prefix is gated at build' }, [], `${Q} ready --pr ${shellArg(o.pr)} --no-screen`, 'none');
   if (o.baseRed) return conditionalReady(env, o, []);
   if (o.fixesBaseRed && env.train.gates) {
     const unknown = invalidBaseRedKeys(o.fixesBaseRed, env.train.gates);
@@ -268,22 +270,22 @@ export async function trainReady(ctx: QueueContext, o: ReadyOptions): Promise<Tr
     const d = await dispatchCi(ctx, { pr: o.pr, pregate: o.pregate, ...o.dispatchCi });
     ciLines.push(...d.lines);
     if ('failure' in d) {
-      const again = `${Q} ready --pr ${o.pr} ${o.screen === 'screen' ? '--screen' : '--no-screen'} --dispatch-ci ${o.dispatchCi.workflows.join(',')} --timeout ${o.dispatchCi.timeoutSec}`;
+      const again = `${Q} ready --pr ${shellArg(o.pr)} ${o.screen === 'screen' ? '--screen' : '--no-screen'} --dispatch-ci ${shellArg(o.dispatchCi.workflows.join(','))} --timeout ${o.dispatchCi.timeoutSec}`;
       return (d.failure.code === 'QUEUE_TRAIN_PENDING' ? outPending : outRefused)(d.failure, ciLines, d.failure.code === 'QUEUE_TRAIN_PENDING' ? again : `read the run, repair, push, run /gstack-ship, then ${again}`, 'none');
     }
   }
   const base = ready(ctx, o);
   base.lines.unshift(...ciLines);
   if (!base.ok) {
-    const out = outRefused(base.failure!, base.lines, `fix the refusal, then ${Q} ready --pr ${o.pr} --screen|--no-screen`, base.run);
+    const out = outRefused(base.failure!, base.lines, `fix the refusal, then ${Q} ready --pr ${shellArg(o.pr)} --screen|--no-screen`, base.run);
     return ['QUEUE_VERIFY_MISMATCH', 'QUEUE_STAMP_NOT_STAMP_ONLY'].includes(base.failure!.code) ? { ...out, exit: EXIT.fail } : out;
   }
   const head = git(ctx.repoRoot, ['rev-parse', 'HEAD']).out;
   const baseSha = git(ctx.repoRoot, ['rev-parse', `${env.remote}/${ctx.base}`]).out;
   const kind = classifyTrainHead({ repoRoot: ctx.repoRoot, baseRef: ctx.base, head });
-  if (kind.kind === 'invalid') return outRefused({ code: 'QUEUE_NOT_READY', message: `the Version Gate refuses ${head.slice(0, 12)}: ${kind.reason}` }, base.lines, `fix the head, push, then ${Q} ready --pr ${o.pr} --screen|--no-screen`, 'none');
+  if (kind.kind === 'invalid') return outRefused({ code: 'QUEUE_NOT_READY', message: `the Version Gate refuses ${head.slice(0, 12)}: ${kind.reason}` }, base.lines, `fix the head, push, then ${Q} ready --pr ${shellArg(o.pr)} --screen|--no-screen`, 'none');
   const info = prInfo(ctx, o.pr);
-  if ('error' in info) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: info.error }, base.lines, `${Q} ready --pr ${o.pr} --screen|--no-screen once gh can read the PR`, 'none');
+  if ('error' in info) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: info.error }, base.lines, `${Q} ready --pr ${shellArg(o.pr)} --screen|--no-screen once gh can read the PR`, 'none');
   const wave = checkWavePin(env, o.pr, info);
   if (wave && 'failure' in wave) return outRefused(wave.failure, base.lines, `${Q} wave status (rebuild the wave without a moved constituent: ${Q} wave build --wave <nonce> --drop <pr>)`, 'none');
   const sel = await screenSelection(env, head, baseSha);
@@ -297,8 +299,8 @@ export async function trainReady(ctx: QueueContext, o: ReadyOptions): Promise<Tr
   if (overlap.conflicts && o.screen !== 'screen') {
     // The fix follows the crew template (captain/templates/CREW.md rule 14): a lane merges the base into a READY PR only on
     // the controller's word, so the refusal is reported and the merge waits for that word.
-    return outRefused({ code: 'QUEUE_TRAIN_CONFLICT', message: `#${o.pr} conflicts with ${ctx.base}@${baseSha.slice(0, 12)} beyond the CHANGELOG and the stamp files (${overlap.conflicts.join(', ')}); the train would stop at this PR` },
-      lines, `report the conflict to the controller; on its word merge ${ctx.base} into the pin (never rebase), resolve, push, run /gstack-ship, then ${Q} ready --pr ${o.pr} --screen|--no-screen`, 'none');
+    return outRefused({ code: 'QUEUE_TRAIN_CONFLICT', message: `#${o.pr} conflicts with ${ctx.base}@${baseSha.slice(0, 12)} beyond the CHANGELOG and the stamp files (${overlap.conflicts.map(clean).join(', ')}); the train would stop at this PR` },
+      lines, `report the conflict to the controller; on its word merge ${ctx.base} into the pin (never rebase), resolve, push, run /gstack-ship, then ${Q} ready --pr ${shellArg(o.pr)} --screen|--no-screen`, 'none');
   }
   if (!loadReady(env.repo.keys, o.pr, head)) rebuildFromNotes(ctx.repoRoot, env.remote);
   const prior = loadReady(env.repo.keys, o.pr, head);
@@ -308,14 +310,14 @@ export async function trainReady(ctx: QueueContext, o: ReadyOptions): Promise<Tr
     lines.push(...verdictLines(o.pr, prior.screen.run, read));
     if (recordVerdict(prior.screen, read) && !o.dryRun) { prior.updated_at = nowIso(); persist(ctx.repoRoot, [prior], { remote: env.remote }); }
     if (read.kind === 'red') {
-      return outRefused({ code: 'QUEUE_SCREEN_RED', message: `the screen recorded for ${head.slice(0, 12)} (run ${prior.screen.run}) is RED on ${read.red.join(', ') || 'its gate binding'}; this head is not READY under any screen choice` },
-        lines, `repair, push a new head, run /gstack-ship, then ${Q} ready --pr ${o.pr} --screen`, readyPath(env.repo.key, o.pr, head));
+      return outRefused({ code: 'QUEUE_SCREEN_RED', message: `the screen recorded for ${head.slice(0, 12)} (run ${prior.screen.run}) is RED on ${read.red.map(clean).join(', ') || 'its gate binding'}; this head is not READY under any screen choice` },
+        lines, `repair, push a new head, run /gstack-ship, then ${Q} ready --pr ${shellArg(o.pr)} --screen`, readyPath(env.repo.key, o.pr, head));
     }
   }
   const rec = sel.recommend ?? 'no-screen';
   if (!o.screen) {
     return outRefused({ code: 'READY_SCREEN_CHOICE_REQUIRED', message: `the base policy runs merge trains; choose --screen or --no-screen (recommended: --${rec})` }, lines,
-      `${Q} ready --pr ${o.pr} --${rec}`, 'none');
+      `${Q} ready --pr ${shellArg(o.pr)} --${rec}`, 'none');
   }
   const plan = trainPlan(env, info.body, baseSha, head, lines);
   if (plan.failure) return outRefused(plan.failure, lines, plan.failure.fix, 'none');
@@ -332,11 +334,11 @@ export async function trainReady(ctx: QueueContext, o: ReadyOptions): Promise<Tr
   lines.splice(lines.findIndex(l => l.startsWith('READY ')) + 1, 0, screenLine(choice));
   const now = nowIso();
   const receipt: ReadyReceipt = { schema: 1, kind: 'ready', repo_key: env.repo.key, pr: o.pr, head, base_sha: baseSha, ready_at: prior?.ready_at ?? now, screen: choice, updated_at: now, ...(o.fixesBaseRed ? { fixes_base_red: o.fixesBaseRed } : {}), ...(plan.record ? { plan: plan.record } : {}) };
-  if (o.fixesBaseRed) lines.push(`FIXES_BASE_RED: ${o.fixesBaseRed.join(', ')} (T0 may be red on exactly these gate cases while this PR rides at slot 1)`);
-  if (o.dryRun) return outOk([...lines, 'DRY-RUN: no READY receipt written, nothing dispatched'], `${Q} ready --pr ${o.pr} --${o.screen}${o.broad ? ' --broad' : ''}`, 'none');
-  const refused = recordReceipt(env, receipt, lines, `${Q} ready --pr ${o.pr} --${o.screen}${o.broad ? ' --broad' : ''}${o.fixesBaseRed ? ` --fixes-base-red ${o.fixesBaseRed.join(',')}` : ''}`);
+  if (o.fixesBaseRed) lines.push(`FIXES_BASE_RED: ${o.fixesBaseRed.map(clean).join(', ')} (T0 may be red on exactly these gate cases while this PR rides at slot 1)`);
+  if (o.dryRun) return outOk([...lines, 'DRY-RUN: no READY receipt written, nothing dispatched'], `${Q} ready --pr ${shellArg(o.pr)} --${o.screen}${o.broad ? ' --broad' : ''}`, 'none');
+  const refused = recordReceipt(env, receipt, lines, `${Q} ready --pr ${shellArg(o.pr)} --${o.screen}${o.broad ? ' --broad' : ''}${o.fixesBaseRed ? ` --fixes-base-red ${shellArg(o.fixesBaseRed.join(','))}` : ''}`);
   if (refused) return refused;
-  return outOk(lines, `send the READY block; the coordinator builds the train: ${Q} train build --prs ${o.pr}@${head},...`, readyPath(env.repo.key, o.pr, head));
+  return outOk(lines, `send the READY block; the coordinator builds the train: ${Q} train build --prs ${shellArg(`${o.pr}@${head}`)},...`, readyPath(env.repo.key, o.pr, head));
 }
 
 /**
@@ -349,24 +351,24 @@ export function verifyScreen(ctx: QueueContext, o: { pr: string }): TrainOut {
   const view = ctx.gh(['pr', 'view', o.pr, '--json', 'headRefOid']);
   let head = '';
   try { head = view.ok ? String(JSON.parse(view.out).headRefOid ?? '') : ''; } catch {}
-  if (!/^[0-9a-f]{40,64}$/.test(head)) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: `cannot read PR #${o.pr}'s head through gh (${(view.err ?? view.out).trim().slice(0, 120) || 'no headRefOid'})` }, [], `${Q} verify --pr ${o.pr} --screen`, 'none');
+  if (!/^[0-9a-f]{40,64}$/.test(head)) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: `cannot read PR #${o.pr}'s head through gh (${(view.err ?? view.out).trim().slice(0, 120) || 'no headRefOid'})` }, [], `${Q} verify --pr ${shellArg(o.pr)} --screen`, 'none');
   if (!loadReady(env.repo.keys, o.pr, head)) rebuildFromNotes(ctx.repoRoot, env.remote);
   const receipt = loadReady(env.repo.keys, o.pr, head);
   const run = receipt ? readyPath(receipt.repo_key, o.pr, head) : 'none';
-  if (!receipt) return outRefused({ code: 'QUEUE_NOT_READY', message: `no READY receipt for #${o.pr} at ${head.slice(0, 12)} (local state or refs/notes/gstack-trains)` }, [], `the lane runs ${Q} ready --pr ${o.pr} --screen|--no-screen`, 'none');
+  if (!receipt) return outRefused({ code: 'QUEUE_NOT_READY', message: `no READY receipt for #${o.pr} at ${head.slice(0, 12)} (local state or refs/notes/gstack-trains)` }, [], `the lane runs ${Q} ready --pr ${shellArg(o.pr)} --screen|--no-screen`, 'none');
   const lines = [`READY: #${o.pr} ${head} ready_at=${receipt.ready_at}`, screenLine(receipt.screen)];
-  if (receipt.screen.choice !== 'screen' || !receipt.screen.run) return outOk([...lines, `SCREEN_VERDICT: #${o.pr} none (${receipt.screen.choice === 'screen' ? 'no run recorded' : 'READY --no-screen'})`], `${Q} train build --prs ${o.pr}@${head},...`, run);
+  if (receipt.screen.choice !== 'screen' || !receipt.screen.run) return outOk([...lines, `SCREEN_VERDICT: #${o.pr} none (${receipt.screen.choice === 'screen' ? 'no run recorded' : 'READY --no-screen'})`], `${Q} train build --prs ${shellArg(`${o.pr}@${head}`)},...`, run);
   const slug = repoSlug(ctx);
-  if (!slug) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, lines, `${Q} verify --pr ${o.pr} --screen`, run);
+  if (!slug) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, lines, `${Q} verify --pr ${shellArg(o.pr)} --screen`, run);
   const read = screenVerdict(ctx, slug, receipt.screen.run);
   lines.push(...verdictLines(o.pr, receipt.screen.run, read));
   if (recordVerdict(receipt.screen, read)) { receipt.updated_at = nowIso(); lines.push(`READY_RECEIPT: ${run} (${persist(ctx.repoRoot, [receipt], { remote: env.remote }).detail}; verdict recorded)`); }
-  const again = `${Q} verify --pr ${o.pr} --screen`;
+  const again = `${Q} verify --pr ${shellArg(o.pr)} --screen`;
   switch (read.kind) {
-    case 'green': return outOk(lines, `${Q} train build --prs ${o.pr}@${head},...`, run);
-    case 'pending': return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `the screen run ${receipt.screen.run} has not finished (${read.detail})` }, lines, again, run);
-    case 'red': return { ...outRefused({ code: 'QUEUE_SCREEN_RED', message: `the screen of #${o.pr} at ${head.slice(0, 12)} (run ${receipt.screen.run}) is RED on ${read.red.join(', ') || 'its gate binding'}` }, lines, `repair, push a new head, run /gstack-ship, then ${Q} ready --pr ${o.pr} --screen`, run), exit: EXIT.fail };
-    case 'not-run': return outRefused({ code: 'QUEUE_SCREEN_NOT_RUN', message: `the screen of #${o.pr} (run ${receipt.screen.run}) concluded success with no slice: ${read.detail}; it is not a screen, and this head is not screened` }, lines, `${Q} ready --pr ${o.pr} --screen (dispatches a fresh screen)`, run);
-    default: return outRefused({ code: 'QUEUE_PROOF_MISSING', message: `the screen of #${o.pr} (run ${receipt.screen.run}) has no verdict to read: ${read.detail}` }, lines, read.kind === 'incomplete' ? `${Q} ready --pr ${o.pr} --screen (dispatches a fresh screen)` : again, run);
+    case 'green': return outOk(lines, `${Q} train build --prs ${shellArg(`${o.pr}@${head}`)},...`, run);
+    case 'pending': return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `the screen run ${receipt.screen.run} has not finished (${clean(read.detail)})` }, lines, again, run);
+    case 'red': return { ...outRefused({ code: 'QUEUE_SCREEN_RED', message: `the screen of #${o.pr} at ${head.slice(0, 12)} (run ${receipt.screen.run}) is RED on ${read.red.map(clean).join(', ') || 'its gate binding'}` }, lines, `repair, push a new head, run /gstack-ship, then ${Q} ready --pr ${shellArg(o.pr)} --screen`, run), exit: EXIT.fail };
+    case 'not-run': return outRefused({ code: 'QUEUE_SCREEN_NOT_RUN', message: `the screen of #${o.pr} (run ${receipt.screen.run}) concluded success with no slice: ${clean(read.detail)}; it is not a screen, and this head is not screened` }, lines, `${Q} ready --pr ${shellArg(o.pr)} --screen (dispatches a fresh screen)`, run);
+    default: return outRefused({ code: 'QUEUE_PROOF_MISSING', message: `the screen of #${o.pr} (run ${receipt.screen.run}) has no verdict to read: ${clean(read.detail)}` }, lines, read.kind === 'incomplete' ? `${Q} ready --pr ${shellArg(o.pr)} --screen (dispatches a fresh screen)` : again, run);
   }
 }

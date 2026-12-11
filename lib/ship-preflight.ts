@@ -9,7 +9,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { findCarry, laneMapping, mappingCoverage } from './ci-carry';
+import { shellArg } from './run-evidence';
 import { defaultBaseBranch } from './default-base';
+import { resolveBaseBranch } from './ship-policy';
 import { isConfigUnavailable, loadConfigFromBase, loadConfigFromHead } from './pregate/config';
 import { canDispatch } from './pregate/workflows';
 import { buildRunCheck } from './pregate/run-check';
@@ -115,7 +117,7 @@ function integrate(cwd: string, base: string, run: string | undefined, r: Report
     return false;
   }
   const fetch = git(cwd, ['fetch', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], 300_000);
-  if (fetch.status !== 0) { r.stop(`git fetch origin ${base} failed: ${firstLine(fetch.stderr)}; restore access first`); return false; }
+  if (fetch.status !== 0) { r.stop(`git fetch origin ${shellArg(base)} failed: ${firstLine(fetch.stderr)}; restore access first`); return false; }
   const remoteHead = git(cwd, ['ls-remote', '--symref', 'origin', 'HEAD'], 60_000);
   if (remoteHead.status !== 0) { r.stop(`git ls-remote origin HEAD failed: ${firstLine(remoteHead.stderr)}; restore access first`); return false; }
   const head = /^ref: refs\/heads\/(\S+)\s+HEAD$/m.exec(remoteHead.stdout)?.[1] ?? defaultBaseBranch(cwd).branch;
@@ -142,11 +144,11 @@ function integrate(cwd: string, base: string, run: string | undefined, r: Report
     if (reused) { r.stop(`${reused.slice('PR_REVIEW_RUN_USED: '.length)} in PR #${n}'s body: a run id names one /ship run, so each head's rounds count once; start this /ship with a new --run id (gstack-evals#406)`); return false; }
     if (hist.status !== 0 || !histLines.some(l => l.startsWith('PR_REVIEW_FLAGS: '))) r.add('PR_REVIEW_FLAGS: --prior-rounds 0').add(`PR_REVIEW_ROUTE: first (history unavailable: ${firstLine(hist.stderr) || `gstack-ship-receipt history exit ${hist.status}`}; the plan counts this run's rounds only)`);
     if (line.startsWith('CARRY: would carry')) {
-      r.next(`carry route (Step 1.4): fix what the base merge broke (CHANGELOG, size caps), commit, gstack-ship-release push --branch ${branch} --early, gstack-ci-carry wait --base ${base} (CI_CARRY: none is not a stop), gstack-pregate --allow-repo-commands, then gstack-ship-receipt carry --pr ${n} --base ${base} --pregate .gstack/tmp/pregate.json`);
+      r.next(`carry route (Step 1.4): fix what the base merge broke (CHANGELOG, size caps), commit, gstack-ship-release push --branch ${shellArg(branch)} --early, gstack-ci-carry wait --base ${shellArg(base)} (CI_CARRY: none is not a stop), gstack-pregate --allow-repo-commands, then gstack-ship-receipt carry --pr ${n} --base ${shellArg(base)} --pregate .gstack/tmp/pregate.json`);
       return false;
     }
     if (line === 'CARRY: refused (RECEIPT_CARRY_SCOPED_REVIEW)') {
-      r.next(`carry route (Step 1.4): the base edited context next to reviewed hunks: fix what the base merge broke (CHANGELOG, size caps), commit and push; then gstack-ship-receipt carry --pr ${n} --base ${base} writes the packet for that head; one scoped reader (not a review round) reads it; gstack-pregate --allow-repo-commands, then carry again with --scoped-review <record.json> --pregate .gstack/tmp/pregate.json; a blocking finding runs Steps 2-16`);
+      r.next(`carry route (Step 1.4): the base edited context next to reviewed hunks: fix what the base merge broke (CHANGELOG, size caps), commit and push; then gstack-ship-receipt carry --pr ${n} --base ${shellArg(base)} writes the packet for that head; one scoped reader (not a review round) reads it; gstack-pregate --allow-repo-commands, then carry again with --scoped-review <record.json> --pregate .gstack/tmp/pregate.json; a blocking finding runs Steps 2-16`);
       return false;
     }
   } else r.add('PR: none open');
@@ -154,7 +156,7 @@ function integrate(cwd: string, base: string, run: string | undefined, r: Report
   if (apple.length) r.add(`APPLE: ${short([...new Set(apple)], 3)}`).next('Step 0.9: for an App Store/TestFlight ask, confirm the app target and follow apple-release.md; otherwise ignore');
   const scope = bin(cwd, 'gstack-diff-scope', [`origin/${base}`], 60_000).stdout;
   const scopeError = /^SCOPE_ERROR=(?!unmatched)(\S+)/m.exec(scope)?.[1];
-  if (scopeError) r.add(`SCOPE: unknown (gstack-diff-scope origin/${base}: SCOPE_ERROR=${scopeError})`);
+  if (scopeError) r.add(`SCOPE: unknown (gstack-diff-scope ${shellArg(`origin/${base}`)}: SCOPE_ERROR=${scopeError})`);
   else r.add(`SCOPE: frontend=${/SCOPE_FRONTEND=true/.test(scope)}${/SCOPE_FRONTEND=true/.test(scope) ? ' (Step 9 runs the static design lite check only, no preview declared; mention /design-review when no design review exists)' : ''}`);
   if (!merge(cwd, base, r)) return false;
   if (!run) return true;
@@ -172,10 +174,10 @@ function prSized(cwd: string, base: string, n: string, r: Report): boolean {
   if (!pr || !/^[1-9]\d*$/.test(pr) || prHead !== git(cwd, ['rev-parse', 'HEAD']).stdout.trim()) return true;
   const local = git(cwd, ['diff', '--name-only', forkPoint(cwd, base), 'HEAD']).stdout.split('\n').filter(Boolean).length;
   if (local >= Number(pr) && local <= 2 * Number(pr) + 50) return true;
-  const word = /^[A-Za-z0-9._\/-]+$/.test(prBase ?? '') ? prBase! : `'${(prBase ?? '').replace(/'/g, "'\\''")}'`;
+  const word = shellArg(prBase ?? '');
   r.stop(`the diff against origin/${base} lists ${local} files but PR #${n} changes ${pr} (its base is ${word}): ${prBase === base
     ? `origin is not the PR's base repository (a fork) or its ${base} has moved; fetch the PR's base repository's ${base} into origin/${base}, then rerun`
-    : `origin/${base} is not the PR's base; rerun with --base ${word} after git fetch origin +refs/heads/${word}:refs/remotes/origin/${word}`}`);
+    : `origin/${base} is not the PR's base; rerun with --base ${word} after git fetch origin ${shellArg(`+refs/heads/${prBase ?? ''}:refs/remotes/origin/${prBase ?? ''}`)}`}`);
   return false;
 }
 
@@ -206,7 +208,7 @@ function merge(cwd: string, base: string, r: Report): boolean {
       const conflicts = git(cwd, ['diff', '--name-only', '--diff-filter=U']).stdout.split('\n').filter(Boolean);
       r.stop(conflicts.length
         ? `merge conflicts in ${short(conflicts, 8)}: resolve simple ones (VERSION, schema.rb, CHANGELOG ordering) yourself; for complex or ambiguous ones ask (Step 3), then commit the merge and rerun`
-        : `git merge origin/${base} failed: ${firstLine(m.stderr || m.stdout)}`);
+        : `git merge ${shellArg(`origin/${base}`)} failed: ${firstLine(m.stderr || m.stdout)}`);
       return false;
     }
     const after = git(cwd, ['rev-parse', 'HEAD']).stdout.trim();
@@ -410,9 +412,10 @@ function simulate(cwd: string, base: string, list: { label: string; command: str
 
 export async function preflight(argv: readonly string[], cwd: string): Promise<{ text: string; exit: number }> {
   const { flag, has } = flagReader(argv);
-  const base = flag('--base');
+  let base = flag('--base');
   const list = lanes(argv);
   if (has('--help') || has('-h')) return { text: PREFLIGHT_HELP + '\n', exit: 0 };
+  if (base) { try { base = resolveBaseBranch(cwd, base); } catch (e) { return { text: `gstack-ship-preflight: ${e instanceof Error ? e.message : String(e)}\n`, exit: 2 }; } }
   if (has('--audit')) {
     const out = flag('--out');
     if (!base || !out) return { text: 'gstack-ship-preflight: --audit needs --base <base> --out <dir>\n', exit: 2 };

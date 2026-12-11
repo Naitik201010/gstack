@@ -106,6 +106,28 @@ describe('the screen verdict comes from the run', () => {
     expect([none.status, line(none.out, 'SCREEN_VERDICT:')]).toEqual([EXIT.ok, 'SCREEN_VERDICT: #3 none (READY --no-screen)']);
   }, 120_000);
 
+  // Value: protects=a screen whose gate_workflow has parentheses prints the quoted name in SCREEN_DISPATCH lines, dry-run (with its inputs) and dispatched;
+  //   fails_when=either line prints the bare name, which a shell reads as a subshell; why_new=screen quoting was identity-tested only with evals.yml on main; seam=the gh shim's rules keyed by workflow name; no_claim=real GitHub dispatch of a paren workflow
+  test('a paren gate_workflow is quoted in SCREEN_DISPATCH, dry-run and dispatched', () => {
+    const { fx, pregate } = readyFixture();
+    const { repo } = fx;
+    repo.git('checkout', '-q', 'origin/main');
+    const policyPath = path.join(repo.work, '.gstack', 'ship-policy.json');
+    const policy = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+    policy.train.gate_workflow = 'evals(x).yml';
+    fs.writeFileSync(policyPath, JSON.stringify(policy, null, 2) + '\n');
+    repo.git('add', '-A', '.gstack');
+    repo.git('commit', '-q', '-m', 'paren gate workflow');
+    repo.git('push', '-q', 'origin', 'HEAD:main');
+    repo.git('fetch', '-q', 'origin', 'main');
+    repo.git('checkout', '-q', 'pr-1');
+    const dry = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--screen', '--dry-run']);
+    expect([dry.status, line(dry.out, 'SCREEN_DISPATCH:')]).toEqual([EXIT.ok, expect.stringMatching(/^SCREEN_DISPATCH: 'evals\(x\)\.yml' --ref main evals_all=false expected_sha=[0-9a-f]{40} nonce=\S+ base_ref=main base_sha=[0-9a-f]{40} screen_pr=1 screen_merge_sha=[0-9a-f]{40} screen_policy=narrow \(dry run: not dispatched\)$/)]);
+    fx.write(d => { d.rules['evals(x).yml'] = GREEN_SCREEN; });
+    const first = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--screen']);
+    expect([first.status, line(first.out, 'SCREEN_DISPATCH:')]).toEqual([EXIT.ok, expect.stringMatching(/^SCREEN_DISPATCH: 'evals\(x\)\.yml' run \d+ /)]);
+  }, 120_000);
+
   // Value: protects=a screen that concluded success with no slice (18 of 41 PR screens on 2026-10-26, superseded by a push before the plan) is NOT-RUN at verdict, not a screen and not a stale ref;
   // fails_when=verify --screen calls it GREEN, HOLLOW or QUEUE_SCREEN_STALE_REF, or ready follows it; why_new=the hollow outcome reused the stale-ref code; seam=the gh shim's run with no plan artifact; no_claim=why evals.yml planned nothing
   // Value: protects=train build --dry-run (with or without --stack-tests) writes nothing: the screen verdict it reads is printed, not recorded in the READY receipt or pushed to refs/notes/gstack-trains, as its DRY-RUN line says;
@@ -451,6 +473,27 @@ describe('ready --dispatch-ci', () => {
     const fork = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'free-tests.yml']);
     expect([fork.status, fork.err]).toEqual([EXIT.refused, expect.stringMatching(/#1's head is on a fork.*not dispatched.*\(QUEUE_TRAIN_UNTRUSTED\)/)]);
     expect(queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', '../evil.yml']).status).toBe(EXIT.usage);
+    expect(queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'ok.yml,-x.yml']).status).toBe(EXIT.usage);
+    fx.write(d => { (d.prs['1'] as any).isCrossRepository = false; d.rules['deploy(staging).yml'] = { ci: 'deploy', conclusion: 'failure', headSha: head }; });
+    const paren = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'deploy(staging).yml', '--timeout', '5']);
+    expect([paren.status, line(paren.out, 'CI_DISPATCH:')]).toEqual([EXIT.refused, expect.stringMatching(/^CI_DISPATCH: 'deploy\(staging\)\.yml' --ref pr-1 run \d+ /)]);
+    // Value: protects=--dispatch-ci with a paren workflow name quotes it (and a paren branch) on success, refused, prior-concluded, timeout and rerun lines;
+    //   fails_when=any line prints the bare name a shell misreads; why_new=only success/gh-failure lines were identity-tested with plain names; seam=gh shim rules keyed by workflow name; no_claim=real GitHub dispatch
+    fx.write(d => { d.runs.length = 0; d.rules['deploy(staging).yml'] = { fail: true }; });
+    const refusedParen = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'deploy(staging).yml', '--timeout', '5']);
+    expect([refusedParen.status, refusedParen.err]).toEqual([EXIT.refused, expect.stringContaining("gh workflow run 'deploy(staging).yml' --ref pr-1 failed (HTTP 422: dispatch refused)")]);
+    fx.write(d => { d.runs.length = 0; d.rules['deploy(staging).yml'] = { ci: 'deploy', conclusion: 'failure', headSha: head }; });
+    queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'deploy(staging).yml', '--timeout', '5']);
+    const priorParen = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'deploy(staging).yml', '--timeout', '5']);
+    expect([priorParen.status, line(priorParen.out, 'CI_DISPATCH:')]).toEqual([EXIT.refused, expect.stringMatching(/^CI_DISPATCH: 'deploy\(staging\)\.yml' not dispatched \(run \d+ already concluded failure at this head\)$/)]);
+    fx.write(d => { d.runs.length = 0; d.rules['deploy(staging).yml'] = { status: 'in_progress', conclusion: null }; });
+    const pendingParen = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'deploy(staging).yml', '--timeout', '5']);
+    expect([pendingParen.status, line(pendingParen.out, 'CI_DISPATCH:')]).toEqual([EXIT.refused, "CI_DISPATCH: 'deploy(staging).yml' --ref pr-1 no run appeared"]);
+    expect(pendingParen.out).toContain("--dispatch-ci 'deploy(staging).yml' --timeout 5");
+    expect(pendingParen.err).toContain('(QUEUE_TRAIN_PENDING)');
+    fx.write(d => { d.runs.length = 0; d.rules['deploy(staging).yml'] = { ci: 'deploy', conclusion: 'failure', headSha: head }; (d.prs['1'] as any).headRefName = 'fix(x)'; });
+    const branchParen = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'deploy(staging).yml', '--timeout', '5']);
+    expect([branchParen.status, line(branchParen.out, 'CI_DISPATCH:')]).toEqual([EXIT.refused, expect.stringMatching(/^CI_DISPATCH: 'deploy\(staging\)\.yml' --ref 'fix\(x\)' run \d+ /)]);
   }, 120_000);
 
   // Value: protects=a conflicting PR cut before main gained windows-smoke.yml still gets its free-tests dispatch when the hint names both workflows (GitHub reads the workflow file from the branch, so dispatching the missing one could only fail);
@@ -461,8 +504,9 @@ describe('ready --dispatch-ci', () => {
     repo.git('checkout', '-q', 'origin/main');
     fs.mkdirSync(path.join(repo.work, '.github', 'workflows'), { recursive: true });
     fs.writeFileSync(path.join(repo.work, '.github', 'workflows', 'windows-smoke.yml'), 'name: Windows Smoke\n');
+    fs.writeFileSync(path.join(repo.work, '.github', 'workflows', 'deploy(x).yml'), 'name: Deploy X\n');
     repo.git('add', '-A');
-    repo.git('commit', '-q', '-m', 'add windows-smoke.yml');
+    repo.git('commit', '-q', '-m', 'add windows-smoke.yml and deploy(x).yml');
     repo.git('push', '-q', 'origin', 'HEAD:main');
     repo.git('fetch', '-q', 'origin', 'main');
     repo.git('checkout', '-q', 'pr-1');
@@ -471,11 +515,13 @@ describe('ready --dispatch-ci', () => {
       d.ci[head] = [];
       d.rules['free-tests.yml'] = { ci: 'free-tests', headSha: head };
       d.rules['windows-smoke.yml'] = { ci: 'windows-smoke', headSha: head };
+      d.rules['deploy(x).yml'] = { ci: 'deploy-x', headSha: head };
     });
-    const r = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'free-tests.yml,windows-smoke.yml', '--timeout', '5']);
+    const r = queue(fx, ['ready', '--pr', '1', '--pregate', pregate, '--no-screen', '--dispatch-ci', 'free-tests.yml,windows-smoke.yml,deploy(x).yml', '--timeout', '5']);
     expect(r.out.split('\n').filter(l => l.startsWith('CI_DISPATCH:'))).toEqual([
       'CI_DISPATCH: free-tests.yml --ref pr-1 run 100 https://example.invalid/runs/100 success',
-      `CI_DISPATCH: windows-smoke.yml not dispatched (.github/workflows/windows-smoke.yml is on main but not in ${head.slice(0, 12)}; the branch predates it, so its pull_request run comes with the stamp commit)`]);
+      `CI_DISPATCH: windows-smoke.yml not dispatched (.github/workflows/windows-smoke.yml is on main but not in ${head.slice(0, 12)}; the branch predates it, so its pull_request run comes with the stamp commit)`,
+      `CI_DISPATCH: 'deploy(x).yml' not dispatched (.github/workflows/deploy(x).yml is on main but not in ${head.slice(0, 12)}; the branch predates it, so its pull_request run comes with the stamp commit)`]);
     expect(dispatches(fx).map(l => l.workflow)).toEqual(['free-tests.yml']);
     expect(line(r.out, 'ci:')).toBe(`ci: green at ${head.slice(0, 12)} (passed=1 failed=0 pending=0 skipped=0)`);
   }, 120_000);

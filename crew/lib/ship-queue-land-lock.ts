@@ -30,6 +30,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { resolveStateRoot } from '../../lib/state-root';
 import { git, type QueueFailure } from './ship-queue-gate';
+import { shellArg } from '../../lib/run-evidence';
 
 export const LAND_LOCK_REF = 'refs/notes/gstack-land';
 export const PUSH_STALE_MS = 10 * 60_000;
@@ -46,7 +47,9 @@ type Released = { released: true; by: string; at: string };
 
 const isSha = (s: string | undefined) => /^[0-9a-f]{40,64}$/.test(s ?? '');
 /** How a lock names its owner in every message: `#<pr>`, or `train <nonce> slot <i> (#<pr>)`. */
-export const lockLabel = (lock: LandLock): string => (lock.train ? `train ${lock.train} slot ${lock.slot} (#${lock.pr})` : `#${lock.pr}`);
+const clean = (s: unknown) => String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
+const tok = (s: unknown) => clean(s).replace(/\s+/g, '_');
+export const lockLabel = (lock: LandLock): string => (lock.train ? `train ${tok(lock.train)} slot ${clean(String(lock.slot ?? ''))} (#${clean(String(lock.pr))})` : `#${clean(String(lock.pr))}`);
 /** The same owner kind, identity and journal: a resume of this run's journal, never just the same PR. */
 export const ownsLock = (lock: LandLock, owner: LockOwner, journal: string): boolean =>
   lock.pr === owner.pr && (lock.train ?? null) === (owner.train ?? null) && (lock.slot ?? null) === (owner.slot ?? null) && lock.journal === journal;
@@ -156,7 +159,7 @@ export function readLock(root: string, remote = 'origin'): LockRead {
   let value: Partial<LandLock> & { released?: boolean };
   try { value = JSON.parse(body.out); } catch { return { state: 'unreadable', sha, detail: 'lock.json is not JSON' }; }
   if (value?.released === true) return { state: 'released', sha };
-  if (!/^\d+$/.test(String(value?.pr)) || typeof value.phase !== 'string' || typeof value.holder !== 'string') return { state: 'unreadable', sha, detail: 'lock.json names no PR, holder and phase' };
+  if (typeof value?.pr !== 'string' || !/^\d+$/.test(value.pr) || !['stamping', 'pushing', 'waiting', 'merging', 'drift', 'between', 'freeze'].includes(value.phase as string) || typeof value.holder !== 'string' || value.holder.trim() === '' || typeof value.journal !== 'string' || value.journal.trim() === '' || (value.slot !== undefined && (!Number.isInteger(value.slot) || value.slot < 0)) || (value.train !== undefined && (typeof value.train !== 'string' || value.train.trim() === '')) || (value.train !== undefined) !== (value.slot !== undefined) || (value.drift_of !== undefined && (typeof value.drift_of !== 'string' || value.drift_of.trim() === '')) || (value.repair_pr !== undefined && (typeof value.repair_pr !== 'string' || value.repair_pr.trim() === '')) || typeof value.started_at !== 'string' || typeof (value.phase_at ?? value.started_at) !== 'string' || !Number.isFinite(Date.parse(value.phase_at ?? value.started_at ?? '')) || (value.started_at !== undefined && (typeof value.started_at !== 'string' || !Number.isFinite(Date.parse(value.started_at))))) return { state: 'unreadable', sha, detail: 'lock.json names no PR, holder, phase and phase time' };
   return { state: 'held', sha, lock: value as LandLock };
 }
 
@@ -205,10 +208,10 @@ export interface AcquireOptions {
 /** Why --break-lock may not break a foreign lock, or null when it may. */
 function unbreakable(lock: LandLock, o: AcquireOptions, age: number): QueueFailure | null {
   const label = lockLabel(lock);
-  if (lock.phase === 'drift' || lock.drift_of) return { code: 'QUEUE_LAND_DRIFT', message: `#${lock.drift_of ?? lock.pr} holds a drift lock; --break-lock never breaks it, only its repair PR's land takes it over`, fix: `gstack-ship-queue land --pr ${lock.drift_of ?? lock.pr} --repair` };
+  if (lock.phase === 'drift' || lock.drift_of) return { code: 'QUEUE_LAND_DRIFT', message: `#${clean(String(lock.drift_of ?? lock.pr))} holds a drift lock; --break-lock never breaks it, only its repair PR's land takes it over`, fix: `gstack-ship-queue land --pr ${shellArg(String(lock.drift_of ?? lock.pr))} --repair` };
   if (lock.phase === 'freeze') return { code: 'QUEUE_TRAIN_FROZEN', message: `${label} holds the land lock for a frozen queue; --break-lock never breaks it, only the repair train the freeze admits takes it over` };
-  if (lock.train && (o.liveTrain?.(lock.train) ?? true) && !o.breakTrainLock) return { code: 'QUEUE_LAND_LOCKED', message: `${label} is a live train run's lock (phase ${lock.phase}); --break-lock refused without --break-train-lock` };
-  if ((lock.phase === 'pushing' || lock.phase === 'merging') && age < PUSH_STALE_MS) return { code: 'QUEUE_LAND_LOCKED', message: `${label}'s holder is mid-${lock.phase === 'pushing' ? 'push' : 'merge'} (${Math.round(age / 1000)} s ago); --break-lock refused` };
+  if (lock.train && (o.liveTrain?.(lock.train) ?? true) && !o.breakTrainLock) return { code: 'QUEUE_LAND_LOCKED', message: `${label} is a live train run's lock (phase ${clean(lock.phase)}); --break-lock refused without --break-train-lock` };
+  if ((lock.phase === 'pushing' || lock.phase === 'merging') && age < PUSH_STALE_MS) return { code: 'QUEUE_LAND_LOCKED', message: `${label}'s holder is mid-${clean(lock.phase) === 'pushing' ? 'push' : 'merge'} (${Math.round(age / 1000)} s ago); --break-lock refused` };
   if (lock.phase === 'between' && age < PUSH_STALE_MS) return { code: 'QUEUE_LAND_LOCKED', message: `${label} is between slots (${Math.round(age / 1000)} s ago); --break-lock refused until it is ${PUSH_STALE_MS / 60_000} minutes old` };
   return null;
 }
@@ -237,26 +240,26 @@ export function acquireLandLock(o: AcquireOptions): { held: HeldLandLock; lines:
   const previousMark = current?.proc?.mark;
   let tookOver: LockTakeover | undefined;
   if (read.state === 'unreadable') {
-    if (!o.breakLock) return { failure: { code: 'QUEUE_LAND_LOCKED', message: `the land lock at ${read.sha.slice(0, 12)} cannot be read (${read.detail}); --break-lock replaces it` }, lines };
-    lines.push(`LOCK: broke an unreadable lock at ${read.sha.slice(0, 12)} (${read.detail})`);
+    if (!o.breakLock) return { failure: { code: 'QUEUE_LAND_LOCKED', message: `the land lock at ${read.sha.slice(0, 12)} cannot be read (${clean(read.detail)}); --break-lock replaces it` }, lines };
+    lines.push(`LOCK: broke an unreadable lock at ${read.sha.slice(0, 12)} (${clean(read.detail)})`);
   } else if (current) {
     const verdict = processScopedLock(current) ? judgeOwner(current, proc ?? thisProcess(), marks) : null;
-    if (verdict?.state === 'running') return { failure: { code: 'QUEUE_LAND_LOCKED', message: `${lockLabel(current)}'s land is still running: ${verdict.why}; a running land's lock is never taken over, --break-lock included`, fix: `wait for it to finish, then rerun land; if it is stuck, stop process ${verdict.pid} and rerun land, which then takes the lock over` }, lines };
+    if (verdict?.state === 'running') return { failure: { code: 'QUEUE_LAND_LOCKED', message: `${lockLabel(current)}'s land is still running: ${clean(verdict.why)}; a running land's lock is never taken over, --break-lock included`, fix: `wait for it to finish, then rerun land; if it is stuck, stop process ${verdict.pid} and rerun land, which then takes the lock over` }, lines };
     const expiry = verdict ? lockExpiry(current) : NaN;
-    if (verdict?.state === 'held' && (own || current.pr === o.owner.pr) && !o.releasesHold && !o.breakLock) return { failure: { code: 'QUEUE_LAND_LOCKED', message: `#${current.pr}'s earlier land left the lock held on purpose: ${verdict.why.replace(/^its land left it held on purpose: /, '')}`, fix: scopedFix(current, 'held', expiry, o.now().getTime(), /changed this checkout/.test(verdict.why)) }, lines };
+    if (verdict?.state === 'held' && (own || current.pr === o.owner.pr) && !o.releasesHold && !o.breakLock) return { failure: { code: 'QUEUE_LAND_LOCKED', message: `#${current.pr}'s earlier land left the lock held on purpose: ${clean(verdict.why.replace(/^its land left it held on purpose: /, ''))}`, fix: scopedFix(current, 'held', expiry, o.now().getTime(), /changed this checkout/.test(verdict.why)) }, lines };
     const allowed = own ? null : o.takeover?.(current) ?? null;
     if (own) { /* this owner's own lock: resumed below */ } else if (allowed) lines.push(allowed);
     else if (verdict && !o.breakLock && (verdict.state === 'gone' || (verdict.state === 'unknown' && o.now().getTime() >= expiry))) {
-      const why = verdict.state === 'gone' ? verdict.why : `it expired at ${new Date(expiry).toISOString()}, and ${verdict.why}`;
+      const why = verdict.state === 'gone' ? verdict.why : `it expired at ${new Date(expiry).toISOString()}, and ${clean(verdict.why)}`;
       tookOver = { pr: current.pr, holder: current.holder, sha: read.sha, why, at: o.now().toISOString() };
-      lines.push(`LOCK_TAKEOVER: ${lockLabel(current)}'s land lock (holder ${current.holder}, phase ${current.phase}, since ${current.phase_at ?? current.started_at}): ${why}`);
+      lines.push(`LOCK_TAKEOVER: ${lockLabel(current)}'s land lock (holder ${tok(current.holder)}, phase ${tok(current.phase)}, since ${tok(current.phase_at ?? current.started_at)}): ${clean(why)}`);
     } else {
       const age = o.now().getTime() - Date.parse(current.phase_at ?? current.started_at);
-      if (!o.breakLock) return { failure: { code: 'QUEUE_LAND_LOCKED', message: `${lockLabel(current)} holds the land lock (${current.holder}, phase ${current.phase}, since ${current.started_at})${verdict ? `; ${verdict.why}` : ''}`, ...(verdict ? { fix: scopedFix(current, verdict.state, expiry, o.now().getTime(), /changed this checkout/.test(verdict.why)) } : {}) }, lines };
-      lines.push(`LOCK_HOLDER: ${lockLabel(current)} holder=${current.holder} phase=${current.phase} since=${current.started_at}`);
+      if (!o.breakLock) return { failure: { code: 'QUEUE_LAND_LOCKED', message: `${lockLabel(current)} holds the land lock (${current.holder}, phase ${tok(current.phase)}, since ${current.started_at})${verdict ? `; ${clean(verdict.why)}` : ''}`, ...(verdict ? { fix: scopedFix(current, verdict.state, expiry, o.now().getTime(), /changed this checkout/.test(verdict.why)) } : {}) }, lines };
+      lines.push(`LOCK_HOLDER: ${lockLabel(current)} holder=${tok(current.holder)} phase=${tok(current.phase)} since=${tok(current.started_at)}`);
       const refusal = unbreakable(current, o, age);
       if (refusal) return { failure: refusal, lines };
-      lines.push(`LOCK: broke ${lockLabel(current)}'s lock (${current.holder}, phase ${current.phase})`);
+      lines.push(`LOCK: broke ${lockLabel(current)}'s lock (${tok(current.holder)}, phase ${tok(current.phase)})`);
     }
   }
   const startedAt = own?.started_at ?? o.now().toISOString();

@@ -18,6 +18,7 @@
  *      issue) to refs/notes/gstack-trains, unless a freeze is already active.
  */
 import { randomBytes } from 'node:crypto';
+import { shellArg } from '../../lib/run-evidence';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -112,7 +113,7 @@ function gateMain(o: Required<Pick<BackstopOptions, 'repo' | 'branch' | 'sha'>> 
   const inputs = { [DISPATCH_INPUTS.evalsAll]: 'true', [DISPATCH_INPUTS.expectedSha]: o.sha, [DISPATCH_INPUTS.nonce]: o.nonce };
   const sent = o.gh(['workflow', 'run', o.train.gate_workflow, '--repo', o.repo, '--ref', o.branch, ...Object.entries(inputs).flatMap(([k, v]) => ['-f', `${k}=${v}`])], GH_MS);
   if (sent.status !== 0) { lines.push(`the gate dispatch failed (${ghFailureReason(sent.stderr)})`); return null; }
-  lines.push(`BACKSTOP: dispatched ${o.train.gate_workflow} on ${o.branch}@${o.sha.slice(0, 12)} (nonce ${o.nonce})`);
+  lines.push(`BACKSTOP: dispatched ${shellArg(o.train.gate_workflow)} on ${shellArg(o.branch)}@${o.sha.slice(0, 12)} (nonce ${o.nonce})`);
   let run: Run | null = null;
   while (o.now() < o.deadline) {
     if (!run) {
@@ -178,7 +179,7 @@ export function runBackstop(o: BackstopOptions): { action: BackstopAction; lines
 }
 
 /** Main does not move while frozen, so rerunning this backstop run gates the same commit again (the workflow has no other trigger than a push). */
-const rerunCommand = (o: BackstopOptions) => `gh run rerun ${o.runId ?? '<this backstop run>'} -R ${o.repo}`;
+const rerunCommand = (o: BackstopOptions) => `gh run rerun ${o.runId ? shellArg(o.runId) : '<this backstop run>'} -R ${shellArg(o.repo)}`;
 
 /** The land note of a merge: direct freeze's admitted repair (gstack-ship-queue land --pin --repair), when main contains its merge. */
 function repairIn(o: BackstopOptions, git: Git, repoKey: string, f: FreezeRecord): { merge_sha: string } | string {
@@ -281,7 +282,7 @@ Exit 0 when inert, superseded, covered, deferred to a freeze's own backstop, or 
 
 if (import.meta.main) {
   const [command, ...rest] = process.argv.slice(2);
-  const flag = (name: string) => { const i = rest.indexOf(`--${name}`); return i >= 0 ? rest[i + 1] : undefined; };
+  const flag = (name: string) => { const eq = rest.find((a) => a.startsWith(`--${name}=`)); if (eq) return eq.slice(name.length + 3); const i = rest.indexOf(`--${name}`); return i >= 0 ? rest[i + 1] : undefined; };
   const minutes = (name: string, fallback: number) => Number(flag(name) ?? fallback) * 60_000;
   const [repo, branch, sha] = [flag('repo'), flag('branch'), flag('sha')];
   if (command !== 'run' || !repo || !branch || !sha) { console.error(USAGE); process.exit(2); }

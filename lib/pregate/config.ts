@@ -145,7 +145,8 @@ export const MAX_LIST = 256;
 const MAX_COMMAND = 512;
 const KEYS = ['runner', 'dependencies', 'empty_lanes', 'selection', 'warn', 'strays', 'diff_guard', 'local', 'guards', 'serial_patterns', 'price_file', 'sealed', 'stall_timeout_s', 'timeout_s', 'step_timeout_s', 'remote_gate', 'allowlist', 'run_profiles', 'remote_gate_runs', 'ship_lanes_from', 'local_skip'];
 const DIFF_GUARD_KEYS = ['allow', 'guardrail_globs', 'guardrail_mode'] as const;
-const LANE_ID = /^[A-Za-z0-9_.-]+\.ya?ml\/[A-Za-z0-9_-]+$/;
+/** `<workflow file>/<job id>`, as discovery names a lane; GitHub allows parentheses in workflow file names, as in `deploy(staging).yml`. */
+const LANE_ID = /^(?!-)(?=[A-Za-z0-9_])[A-Za-z0-9_.()-]+\.ya?ml\/[A-Za-z0-9_-]+$/;
 const MAX_GUARDS = 32;
 const GUARD_KEYS = ['id', 'when', 'command', 'fix', 'timeout_s'];
 /** Shape entries (regexes and path globs): the bypass surface, kept scarce. Pin entries do not count. */
@@ -474,14 +475,14 @@ function newerGstackErrors(parsed: { config: PregateConfig; errors: ConfigError[
 }
 
 export function loadConfigFromBase(repoRoot: string, base: string, knownChecks: readonly string[] = []): ConfigLoad {
-  const ref = `origin/${base.replace(/^origin\//, '')}`;
+  const ref = `origin/${base}`;
   const sha = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-  if (!sha.ok || !sha.out) return { unavailable: true, base: base.replace(/^origin\//, ''), detail: `${ref} is not a resolvable commit` };
+  if (!sha.ok || !sha.out) return { unavailable: true, base, detail: `${ref} is not a resolvable commit` };
   const show = git(repoRoot, ['show', `${sha.out}:${PREGATE_CONFIG_PATH}`]);
   if (!show.ok) {
     // Absent only when the tree says so: a timeout, an oversized blob or a missing/corrupt object must refuse, not hand the run to the user file.
     const entry = git(repoRoot, ['ls-tree', '--name-only', sha.out, '--', PREGATE_CONFIG_PATH]);
-    if (!entry.ok || entry.out) return { unavailable: true, base: base.replace(/^origin\//, ''), detail: `${ref}:${PREGATE_CONFIG_PATH} could not be read and git cannot confirm it is absent` };
+    if (!entry.ok || entry.out) return { unavailable: true, base, detail: `${ref}:${PREGATE_CONFIG_PATH} could not be read and git cannot confirm it is absent` };
     return { config: DEFAULT_CONFIG, errors: [], present: false, label: `${ref}@${sha.out.slice(0, 12)} (no ${PREGATE_CONFIG_PATH})`, kind: 'none' };
   }
   const policy = git(repoRoot, ['show', `${sha.out}:${SHIP_POLICY_PATH}`]);

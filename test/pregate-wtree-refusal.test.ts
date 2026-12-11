@@ -43,6 +43,8 @@ describe('WTREE_UNAVAILABLE (lib/pregate/context.ts)', () => {
     expect(r.line).toEndWith('(WTREE_UNAVAILABLE)');
     expect(r.fix).toContain("export GSTACK_GIT_BASH='C:/Program Files/Git/bin/bash.exe'");
     expect(r.docs).toEndWith('crew/docs/troubleshooting.md#wtree-unavailable');
+    // The $& row: describeRefusal substitutes the base with the same function replacer, so pattern text survives.
+    expect(describeRefusal({ code: 'POLICY_SOURCE_UNAVAILABLE', message: 'x' }, '$&').fix).toContain("'$&'");
   });
 
   test('a gstack-wtree exit keeps its own repair; an exit without one names how to reproduce it', () => {

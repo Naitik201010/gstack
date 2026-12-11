@@ -6,12 +6,13 @@
  * pregate's regen (generated-page freshness) and secrets (credential scan) checks run as always.
  */
 import { spawnSync } from '../spawn-sync';
+import { shellArg } from '../run-evidence';
+import { explicitPath } from '../test-paths';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { bunIsolationArgs } from '../bun-isolation';
 import { addedLines, brokenLinks } from '../doc-links';
 import { classifyDocsOnly } from '../docs-only';
-import { explicitPath } from '../test-paths';
 import type { CheckResult, PregateContext } from './types';
 
 /** The lanes result for a docs-only change, or null when the change is not docs-only (or cannot be classified). */
@@ -27,7 +28,7 @@ export function docsOnlyLane(ctx: PregateContext, base: CheckResult): CheckResul
     const mb = spawnSync('git', ['merge-base', ref, 'HEAD'], { cwd: ctx.repoRoot, encoding: 'utf8', timeout: 30_000 }).stdout.trim();
     broken = brokenLinks(ctx.repoRoot, md, addedLines(ctx.repoRoot, mb || ref, md));
   } catch (e) {
-    return { ...base, status: 'incomplete', code: 'PREGATE_INCOMPLETE', detail: `docs-only: the link check could not read the diff: ${(e as Error).message}`, fix: `git fetch origin ${ctx.base}, then rerun gstack-pregate` };
+    return { ...base, status: 'incomplete', code: 'PREGATE_INCOMPLETE', detail: `docs-only: the link check could not read the diff: ${(e as Error).message}`, fix: `git fetch origin ${shellArg(ctx.base)}, then rerun gstack-pregate` };
   }
   const lines = [...(base.lines ?? []), `docs-only: ${r.files.join(' ')}`, ...broken.map(b => `${b.file}:${b.line}: ${b.target}: ${b.reason}`)];
   if (broken.length) return { ...base, lines, status: 'fail', cause: 'diff', code: 'PREGATE_LANE_FAILED', detail: `docs-only: ${broken.length} broken link(s) on added lines`, fix: 'correct each link or add the heading it names, then rerun gstack-pregate' };
@@ -38,6 +39,6 @@ export function docsOnlyLane(ctx: PregateContext, base: CheckResult): CheckResul
   const run = spawnSync(process.execPath, [...bunIsolationArgs(), 'test', '--timeout=30000', ...tests.map(explicitPath)], { cwd: ctx.repoRoot, encoding: 'utf8', timeout: ctx.timeoutMs, maxBuffer: 64 * 1024 * 1024 });
   const tail = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim().split('\n').slice(-3).join(' | ');
   if (run.status === null) return { ...base, lines: [...lines, tail], status: 'incomplete', code: 'PREGATE_INCOMPLETE', detail: `docs-only: docs reader tests did not finish (${run.error ? run.error.message : `signal ${run.signal ?? 'unknown'}`})`, fix: 'raise --timeout or --step-timeout and rerun gstack-pregate' };
-  if (run.status !== 0) return { ...base, lines: [...lines, tail], status: 'fail', cause: 'diff', code: 'PREGATE_LANE_FAILED', detail: `docs-only: docs reader tests failed (${run.error ? run.error.message : `exit ${run.status}`})`, fix: `bun test ${tests.map(explicitPath).join(' ')}` };
+  if (run.status !== 0) return { ...base, lines: [...lines, tail], status: 'fail', cause: 'diff', code: 'PREGATE_LANE_FAILED', detail: `docs-only: docs reader tests failed (${run.error ? run.error.message : `exit ${run.status}`})`, fix: `bun test ${tests.map(t => shellArg(explicitPath(t))).join(' ')}` };
   return done(`docs-only: ${r.files.length} file(s); links on added lines resolve; ${tests.length} docs reader test file(s) passed; the test suites are not owed`);
 }

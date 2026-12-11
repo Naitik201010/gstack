@@ -520,6 +520,30 @@ describe('the fetch sweep quarantines a stage that fetched (GST-1322 PR B)', () 
   }, 240_000);
 });
 
+describe('review-dispatch pass resume base mismatch', () => {
+  test('resuming a manifest built for another base refuses', () => {
+    const { dir, env } = repo();
+    const out = path.join(dir, '.state/run/resume1');
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'pass-manifest.json'), JSON.stringify({ version: 1, pass: 'r1p1', base: 'main', plan_lines: [], readers: [] }));
+    const r = spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['pass', '--base', 'other', '--out', out, '--pass', 'r1p1'], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('was built for base main, not other');
+  });
+
+  test('a resumed manifest with forged plan lines prints them collapsed to one line', () => {
+    const { dir, env } = repo();
+    const out = path.join(dir, '.state/run/resume2');
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'pass-manifest.json'), JSON.stringify({ version: 1, pass: 'r2p1', base: 'main', plan_lines: ['PLAN\nFORGED_LINE'], readers: [] }));
+    const r = spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['pass', '--base', 'main', '--out', out, '--pass', 'r2p1'], { cwd: dir, env, encoding: 'utf8', timeout: 60_000 });
+    expect(r.status).toBe(0);
+    expect(r.stdout).not.toContain('\nFORGED_LINE');
+    expect(r.stdout).toContain('PLAN FORGED_LINE');
+    expect(r.stdout).toContain('MANIFEST:');
+  });
+});
+
 describe('every checklist a plan names is a file its reader can open (#4410)', () => {
   const design = path.join(ROOT, 'review/design-checklist.md');
   const render = (args: string[]) => spawnSync(path.join(BIN, 'gstack-review-dispatch'), ['render', ...args, '--out', tmp('rp-design-'), '--diff-base', SHA, '--stack', 'node', '--test-fw', 'unknown'], { encoding: 'utf8', timeout: 30_000 });

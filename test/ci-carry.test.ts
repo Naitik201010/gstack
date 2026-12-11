@@ -3,10 +3,16 @@
  * for running a lane again. The dependencies are fakes, so nothing here reaches GitHub.
  */
 import { describe, expect, test } from 'bun:test';
-import { findCarry, shipLanesErrors, waitForRun } from '../lib/ci-carry';
+import { findCarry, perFileCommand, shipLanesErrors, waitForRun } from '../lib/ci-carry';
 import { validateConfig } from '../lib/pregate/config';
 import { receiptSummaryLine, validateReceipt } from '../lib/ship-receipt';
 import type { ApiJob, ApiRun, RunDeps, RunProfile, RunSource, TreeRecord } from '../lib/run-evidence';
+
+describe('perFileCommand', () => {
+  test('dollar-pattern file names stay literal through the {files} replacement', () => {
+    expect(perFileCommand('bun test {files}', ['$&x.ts', 'a$b.ts', "it's.ts"])).toBe("bun test './$&x.ts' './a$b.ts' './it'\\''s.ts'");
+  });
+});
 
 const REPO = 'garrytan/gstack';
 const HEAD = 'a'.repeat(40);
@@ -65,7 +71,7 @@ describe('findCarry', () => {
     expect(why(carry(src, { inventory: () => [] }))).toBe('inventory_empty');
   });
 
-  // Value: protects=fork runs, newer red or running runs, stale runs and empty runs never carry; fails_when=any of them is accepted
+  // Value: protects=fork runs, newer red or running runs, stale runs and empty runs never carry; fails_when=any of them is accepted; why_new=the paren-workflow hint rows joined this test; seam=findCarry rows; no_claim=commit-window carry verdicts (covered in pregate tests)
   test('no run, a fork run, a newer red or running run, a stale run and a run with no tests are refused', () => {
     expect(why(carry(source([])))).toBe('no_run');
     expect(why(carry(source([run(4, { head_repository: { full_name: 'evil/gstack' } })], { 4: record(4) })))).toBe('no_verified_run');
@@ -75,6 +81,10 @@ describe('findCarry', () => {
     expect(why(carry(source([run(4), run(6, { status: 'in_progress', conclusion: null })], { 4: record(4) })))).toBe('no_verified_run');
     expect(why(carry(source([run(4)], { 4: record(4) }, [{ name: 'free-tests', conclusion: 'success', completed_at: '2026-10-30T00:00:00Z' }])))).toBe('no_verified_run');
     expect(why(carry(source([run(4)], { 4: record(4, { files: [] }) })))).toBe('no_tests');
+    const paren = source([run(4, { path: '.github/workflows/deploy(x).yml' })], { 4: record(4, { files: [] }) });
+    paren.profiles['ci-reuse/free-tests'] = { ...PROFILE, workflow: 'deploy(x).yml' };
+    const parenWhy = carry(paren);
+    expect([why(parenWhy), parenWhy.ok ? '' : parenWhy.detail]).toEqual(['no_tests', expect.stringContaining("(gh workflow run 'deploy(x).yml' --ref <branch>)")]);
     expect(why(carry(source([run(4)], { 4: record(4) }), { profiles: ['nope'] }))).toBe('no_profile');
   });
 });

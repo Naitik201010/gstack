@@ -17,6 +17,7 @@
  * Logic: lib/review-scope.ts.
  */
 import { spawnSync } from '../lib/spawn-sync';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -56,6 +57,8 @@ Defaults: --policy from the base branch's .gstack/ship-policy.json review_scope 
 ${exitTableHelp()}`;
 
 function flag(args: string[], name: string): string | undefined {
+  const eq = args.find(a => a.startsWith(`${name}=`));
+  if (eq) return eq.slice(name.length + 1);
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 }
@@ -109,7 +112,8 @@ function refuse(cmd: string, code: 'REVIEW_SCOPE_INPUT' | 'REVIEW_SCOPE_RANGE' |
 
 function cmdClassify(rest: string[], json: boolean): number {
   const repoRoot = git(['rev-parse', '--show-toplevel'], process.cwd()).out.trim() || process.cwd();
-  const base = flag(rest, '--base') ?? resolveBaseBranch(repoRoot);
+  let base: string;
+  try { base = resolveBaseBranch(repoRoot, flag(rest, '--base')); } catch (e) { return refuse('classify', 'REVIEW_SCOPE_INPUT', e instanceof Error ? e.message : String(e)); }
   const pass = Number(flag(rest, '--pass') ?? '1');
   if (!Number.isInteger(pass) || pass < 1) return refuse('classify', 'REVIEW_SCOPE_INPUT', '--pass must be a positive integer');
   const policyFlag = flag(rest, '--policy');
@@ -125,7 +129,7 @@ function cmdClassify(rest: string[], json: boolean): number {
   }
   let findings: ScopeFinding[];
   try { findings = readFindings(flag(rest, '--findings'), 'findings'); } catch (e: any) { return refuse('classify', 'REVIEW_SCOPE_INPUT', e.message); }
-  const baseRef = /^[0-9a-f]{7,64}$/i.test(base) ? base : `origin/${base.replace(/^origin\//, '')}`;
+  const baseRef = /^[0-9a-f]{7,64}$/i.test(base) ? base : `origin/${base}`;
   const mergeBase = git(['merge-base', baseRef, 'HEAD'], repoRoot);
   if (!mergeBase.ok) return refuse('classify', 'REVIEW_SCOPE_RANGE', `cannot resolve the merge base of ${baseRef} and HEAD: ${mergeBase.err}`);
   // Prefixes pinned as lib/pregate/checks/secrets.ts pins them: diff.mnemonicPrefix would print c/ and w/ and nothing would match a finding.
@@ -159,7 +163,7 @@ function cmdDefer(rest: string[], json: boolean): number {
   let findings: ScopedFinding[];
   try { findings = readFindings(flag(rest, '--findings'), 'classified findings') as ScopedFinding[]; } catch (e: any) { return refuse('defer', 'REVIEW_SCOPE_INPUT', e.message); }
   const records: DeferredRecord[] = findings.filter(f => f.scope === 'defer').map(deferredRecord);
-  for (const r of records) process.stderr.write(`DEFERRED: ${r.severity} ${r.path}\n`);
+  for (const r of records) process.stderr.write(`DEFERRED: ${clean(r.severity)} ${clean(r.path)}\n`);
   if (!records.length) process.stderr.write('DEFERRED: none\n');
   const out = flag(rest, '--out');
   if (out) fs.writeFileSync(out, JSON.stringify(records, null, 2) + '\n');
@@ -219,7 +223,7 @@ function cmdSummary(rest: string[], json: boolean): number {
   const trailers = log.stdout.split('\x1e').flatMap(rec => { const [sha, values] = rec.trim().split('\0'); return sha && values ? parseFixTrailers(sha, values.split('\x1f').map(v => v.trim()).filter(Boolean)) : []; });
   const ledgerPasses = files.map(f => ledgerPass(f, keyOf(f)));
   const summary = summarizeReviewLoop(rows, since, ledgers, ledgerPasses, trailers);
-  for (const u of summary.unbound ?? []) process.stderr.write(`REVIEW_SCOPE_UNBOUND: ${u}\n`);
+  for (const u of summary.unbound ?? []) process.stderr.write(`REVIEW_SCOPE_UNBOUND: ${clean(String(u))}\n`);
   // HARN-109: readers that ran with no row of this run behind them leave gstack-review-read at NO_REVIEWS, so a stop, a grant or finish cannot bind them.
   const sinceMs = Date.parse(since);
   const logged = rows.filter(r => r?.via === 'ship' && rowTime(r) >= sinceMs);
@@ -230,7 +234,7 @@ function cmdSummary(rest: string[], json: boolean): number {
   const unloggedPasses = !logged.length ? ran.filter(p => !p.fixCheck) : ran.filter(p => !p.fixCheck && !p.targetedOnly && /^p\d+$/.test(p.name ?? '') && !passRows.some(r => `p${r.pass}` === p.name));
   const unlogged = [...unloggedPasses, ...(fixCheckLedgers.length > fixCheckRows.size ? fixCheckLedgers : [])];
   if (unlogged.length) process.stderr.write(`REVIEW_ROWS_MISSING: ${unloggedPasses.length ? 'readers ran' : 'a fix-check reader ran'} (ledger ${unlogged.map(p => p.name).join(', ')}) with no ${!logged.length ? 'review-log' : unloggedPasses.length ? 'review' : 'review-fix-check'} row from this run since ${since}: Step 9.4's persistence never ran for ${unlogged.length === 1 ? 'it' : 'them'}, so a stop, a fix-check grant or finish cannot bind ${unlogged.length === 1 ? 'it' : 'them'}; log each pass and fix-check with gstack-review-log --start/--finish, and never hand-run a reader\n`);
-  for (const v of summary.voided ?? []) process.stderr.write(`REVIEW_SCOPE_VOIDED: ${v}\n`);
+  for (const v of summary.voided ?? []) process.stderr.write(`REVIEW_SCOPE_VOIDED: ${clean(String(v))}\n`);
   const line = reviewLoopLine(summary);
   // A /ship invocation always runs Step 9 once, or, answering a stop with a fix-check grant, only that fix-check (GST-2968); no row at all means the wrong --since or a review log written elsewhere, never a loop to record.
   if (summary.passes === 0 && !summary.fix_checks) return refuse('summary', 'REVIEW_SCOPE_INPUT', `no review-log row of this branch is a via:ship review at or after ${since}; check REVIEW_SINCE (${line})`);

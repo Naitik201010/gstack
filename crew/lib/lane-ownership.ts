@@ -9,7 +9,10 @@
  * paths may be globs (`lib/**`); `*` and `**` are the only wildcards.
  */
 import { spawnSync } from '../../lib/spawn-sync';
+import { usableBase } from '../../lib/default-base';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
 import { globToRegExp } from '../../lib/ship-policy';
+import { shellArg } from '../../lib/run-evidence';
 
 export interface LaneRef { branch: string; pr: number | null; ref: string }
 export interface LaneFile { path: string; hunks: number; added: number; deleted: number }
@@ -67,8 +70,8 @@ export interface LaneCheckOptions { cwd: string; planned: string[]; branches?: s
 
 export function laneCheck(o: LaneCheckOptions): LaneCheck {
   const remote = o.remote ?? 'origin';
-  const base = o.base ?? (resolveRef(o.cwd, 'HEAD', remote) && git(o.cwd, ['rev-parse', '--abbrev-ref', `${remote}/HEAD`]).ok
-    ? git(o.cwd, ['rev-parse', '--abbrev-ref', `${remote}/HEAD`]).out : `${remote}/main`);
+  const detected = resolveRef(o.cwd, 'HEAD', remote) && git(o.cwd, ['rev-parse', '--abbrev-ref', `${remote}/HEAD`]).ok ? git(o.cwd, ['rev-parse', '--abbrev-ref', `${remote}/HEAD`]).out : null;
+  const base = o.base ?? (detected && usableBase(detected.replace(/^origin\//, '')) ? detected : `${remote}/main`);
   const planned = [...new Set(o.planned.map(p => p.trim()).filter(Boolean))];
   const lanes: LaneDiff[] = [];
   const unresolved: LaneRef[] = [];
@@ -81,7 +84,7 @@ export function laneCheck(o: LaneCheckOptions): LaneCheck {
   }
   for (const lane of refs) {
     const ref = resolveRef(o.cwd, lane.branch, remote);
-    if (!ref) { unresolved.push(lane); lanes.push({ lane, head: null, base: null, files: [], error: `${lane.branch} is not fetched (git fetch ${remote} ${lane.branch})` }); continue; }
+    if (!ref) { unresolved.push(lane); lanes.push({ lane, head: null, base: null, files: [], error: `${lane.branch} is not fetched (git fetch ${shellArg(remote)} ${shellArg(lane.branch)})` }); continue; }
     const diff = diffLane(o.cwd, { ...lane, ref }, base);
     if (diff.error) unresolved.push(diff.lane);
     lanes.push(diff);
@@ -99,12 +102,12 @@ export function renderLaneCheck(c: LaneCheck): string {
   const lines: string[] = [];
   for (const lane of c.lanes) {
     const id = lane.lane.pr !== null ? `PR #${lane.lane.pr} (${lane.lane.branch})` : lane.lane.branch;
-    lines.push(lane.error ? `LANE: ${id} unresolved: ${lane.error}` : `LANE: ${id} head=${lane.head!.slice(0, 12)} files=${lane.files.length}`);
+    lines.push(lane.error ? `LANE: ${clean(id)} unresolved: ${clean(lane.error)}` : `LANE: ${clean(id)} head=${clean(lane.head!.slice(0, 12))} files=${lane.files.length}`);
   }
   for (const x of c.intersections) {
     const id = x.lane.pr !== null ? `PR #${x.lane.pr} (${x.lane.branch})` : x.lane.branch;
-    lines.push(`LANE_CONFLICT: ${x.file} planned=${x.planned} in-flight=${id} hunks=${x.hunks}`);
+    lines.push(`LANE_CONFLICT: ${clean(x.file)} planned=${clean(x.planned)} in-flight=${clean(id)} hunks=${x.hunks}`);
   }
-  lines.push(`LANE_CHECK: ${c.verdict} planned=${c.planned.length} lanes=${c.lanes.length} intersections=${c.intersections.length} unresolved=${c.unresolved.length} base=${c.base}`);
+  lines.push(`LANE_CHECK: ${clean(c.verdict)} planned=${c.planned.length} lanes=${c.lanes.length} intersections=${c.intersections.length} unresolved=${c.unresolved.length} base=${clean(c.base)}`);
   return lines.join('\n') + '\n';
 }

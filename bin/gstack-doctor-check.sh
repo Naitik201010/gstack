@@ -48,6 +48,7 @@ _dc_url() {
 # itself says `fix: ...` (the floor, a skipped upgrade, a Node pin).
 _dc_row() {
   local status="$1" id="$2" detail="$3" fix="${4:-}" code="${5:-}"
+  detail=$(printf %s "$detail" | tr '\t\r\n' '   ' | tr -d '\000-\010\013-\037\177'); fix=$(printf %s "$fix" | tr '\t\r\n' '   ' | tr -d '\000-\010\013-\037\177')
   _dc_rows="$_dc_rows$status	$id	$detail	$fix	$code
 "
   [ "$status" = FAIL ] && _dc_failed="${_dc_failed:+$_dc_failed,}$id"
@@ -483,6 +484,7 @@ _dc_check_revision() {
     _dc_row PASS revision "${installed:-unknown}${head:+ ($head)}$_dc_min_note"
     return
   fi
+  case "$want" in -*) _dc_row FAIL revision "--revision $want starts with '-'" "pass a revision named like a branch or tag, without a leading dash" REVISION_UNMET; return;; esac
   if [ "$want" = "$installed" ] || [ "$want" = "v$installed" ]; then
     _dc_row PASS revision "$installed${head:+ ($head)} matches --revision $want$_dc_min_note"
     return

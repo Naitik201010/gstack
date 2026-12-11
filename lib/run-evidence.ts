@@ -113,9 +113,12 @@ export type BaseMove = { ok: true; base: string } | { ok: false; why: string };
 
 const SHA = /^[0-9a-f]{40}$/;
 const RUN_EVENTS = ['push', 'workflow_dispatch', 'pull_request'];
+import { shellArg, WORKFLOW_FILE, WORKFLOW_FILE_64, CHECK_NAME } from './default-base';
+export { shellArg, WORKFLOW_FILE, WORKFLOW_FILE_64, CHECK_NAME };
 const PROFILE_KEYS = ['workflow', 'events', 'jobs', 'artifact', 'max_age_hours', 'os', 'skippable', 'tree_log_step'];
-const WORKFLOW_FILE = /^[A-Za-z0-9_.-]+\.ya?ml$/;
-const NAME = /^[A-Za-z0-9_.\/-]{1,128}$/;
+const NAME = /^(?!-)[A-Za-z0-9_.\/-]{1,128}$/;
+/** A profile is named after the lane it clears (`clear --run`), so its name takes the parentheses a workflow file name may carry, as in `deploy(staging).yml/build`; artifact names stay plain. */
+const PROFILE_NAME = /^(?!-)(?=[A-Za-z0-9_])[A-Za-z0-9_.\/()-]{1,128}$/;
 export const DEFAULT_MAX_AGE_HOURS = 24;
 /** The scratch branch land.merged_ci runs CI on (lib/land-merged-ci.ts), whose run a main push of that land may reuse (scripts/ci-tree-reuse.ts). */
 export const landBranch = (pr: number | string): string => `gstack-land/${pr}`;
@@ -144,7 +147,7 @@ export function runProfileErrors(profiles: unknown, gateRuns: unknown): Array<{ 
     else for (const [name, raw] of Object.entries(profiles as Record<string, unknown>)) {
       const at = `run_profiles[${JSON.stringify(name)}]`;
       names.add(name);
-      if (!NAME.test(name)) errors.push({ path: at, message: 'name must be 1-128 letters, digits, . _ / -' });
+      if (!PROFILE_NAME.test(name)) errors.push({ path: at, message: 'name must be 1-128 letters, digits, . _ / - or parentheses' });
       const p = raw as Record<string, unknown>;
       if (!p || typeof p !== 'object' || Array.isArray(p)) { errors.push({ path: at, message: 'must be an object' }); continue; }
       for (const k of Object.keys(p)) if (!PROFILE_KEYS.includes(k)) errors.push({ path: `${at}.${k}`, message: `unknown key; valid keys: ${PROFILE_KEYS.join(', ')}` });
@@ -273,7 +276,7 @@ export function verifyRun(deps: RunDeps, o: { repo: string; runRef: string; prof
     if (!headTree) return fail('api_error', `git cannot read the tree of ${run.head_sha}`);
     const baseMoved = o.dispatchable === false
       ? `push a merge of the base to ${run.head_branch || '<branch>'}, or ask the pull request's author to (${p.workflow} cannot be dispatched for this run profile), then gstack-ci-carry wait`
-      : `gh workflow run ${p.workflow} --ref ${run.head_branch || '<branch>'}, then gstack-ci-carry wait`;
+      : `gh workflow run ${shellArg(p.workflow)} --ref ${run.head_branch ? shellArg(run.head_branch) : '<branch>'}, then gstack-ci-carry wait`;
     let moved: RunEvidence['base_moved'];
     if (rec.tree !== headTree) {
       const testedMerge = pr && typeof rec.sha === 'string' && SHA.test(rec.sha) && deps.commitTree(rec.sha) === rec.tree;

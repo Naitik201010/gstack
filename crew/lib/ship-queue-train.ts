@@ -15,6 +15,8 @@
  * scripts/eval-bg.ts's nonce.
  */
 import { randomBytes } from 'node:crypto';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
+import { shellArg } from '../../lib/run-evidence';
 import { DISPATCH_INPUTS, awaitNonceRun, dispatchWorkflow, listDispatchRuns, makeNonce, runForNonce, type WorkflowDispatch } from '../../scripts/eval-bg';
 import { carryReleasedParent, changelogDamage, mergeChangelogs, parseChangelog, type ChangelogSection } from '../../lib/changelog-check';
 import type { ResultStatus } from '../../lib/headless-artifacts';
@@ -58,7 +60,7 @@ export function trainEnv(ctx: QueueContext): TrainEnv | QueueFailure {
 export function fetchBase(ctx: QueueContext): string | null {
   const remote = ctx.remote ?? 'origin';
   const f = git(ctx.repoRoot, ['fetch', '--no-tags', '-q', remote, `+refs/heads/${ctx.base}:refs/remotes/${remote}/${ctx.base}`]);
-  return f.ok ? null : `git fetch ${remote} ${ctx.base} failed: ${f.err.replace(/\s+/g, ' ').trim().slice(0, 160)}`;
+  return f.ok ? null : `git fetch ${shellArg(remote)} ${shellArg(ctx.base)} failed: ${f.err.replace(/\s+/g, ' ').trim().slice(0, 160)}`;
 }
 
 /** Make the train's prefix commits local (another machine built them): fetch train/<nonce>. */
@@ -101,7 +103,7 @@ export function parsePins(spec: string | undefined): Array<{ pr: string; sha: st
 
 export const pinList = (slots: Array<{ pr: string; head: string }>) => slots.map(s => `${s.pr}@${s.head}`).join(',');
 /** `--prs <pins>` for a rebuild of these slots, plus `--order` when the train was built with an explicit order. */
-export const prsArgs = (slots: Array<{ pr: string; head: string }>, explicit?: boolean) => `--prs ${pinList(slots)}${explicit ? ` --order ${slots.map(s => s.pr).join(',')}` : ''}`;
+export const prsArgs = (slots: Array<{ pr: string; head: string }>, explicit?: boolean) => `--prs ${shellArg(pinList(slots))}${explicit ? ` --order ${shellArg(slots.map(s => s.pr).join(','))}` : ''}`;
 
 /**
  * Slot order: screened PRs first, then unscreened PRs fill the remaining
@@ -240,7 +242,7 @@ export function baseOverlap(repoRoot: string, base: string, baseSha: string, hea
   if (!verdict) return { touched, conflicts: null, unknown: false, line: `BASE_OVERLAP: ${baseOverlapLine(base, baseSha, touched)}` };
   const m = mergeStep(repoRoot, baseSha, head, policy);
   const conflicts = 'conflicts' in m ? m.conflicts : null;
-  const said = conflicts ? `the train's merge onto ${base} conflicts beyond the CHANGELOG and the stamp files (${conflicts.join(', ')})` : `the train's merge onto ${base} is clean`;
+  const said = conflicts ? `the train's merge onto ${base} conflicts beyond the CHANGELOG and the stamp files (${conflicts.map(clean).join(', ')})` : `the train's merge onto ${base} is clean`;
   return { touched, conflicts, unknown: false, line: `BASE_OVERLAP: ${baseOverlapLine(base, baseSha, touched)}; ${said}` };
 }
 
@@ -279,12 +281,12 @@ export function nextFor(t: TrainRecord): string {
   const n = t.nonce;
   const unmerged = t.slots.filter(s => !t.merged.some(m => m.pr === s.pr));
   switch (t.state) {
-    case 'built': case 'pushed': case 'free-pending': case 'free-green': case 'dispatch-absent': return `${Q} train build --train ${n}`;
-    case 'dispatch-unknown': return `${Q} train status --train ${n}`;
-    case 'gate-pending': return `${Q} train verdict --train ${n}`;
-    case 'green': case 'merging': return unmerged.length ? `${Q} verify --pr ${unmerged[0]!.pr} --train ${n}` : `${Q} train prune --train ${n}`;
-    case 'red': return `${Q} train bisect --train ${n} --spend-cap <usd>`;
-    case 'incomplete': return `${Q} train verdict --train ${n}`;
+    case 'built': case 'pushed': case 'free-pending': case 'free-green': case 'dispatch-absent': return `${Q} train build --train ${shellArg(n)}`;
+    case 'dispatch-unknown': return `${Q} train status --train ${shellArg(n)}`;
+    case 'gate-pending': return `${Q} train verdict --train ${shellArg(n)}`;
+    case 'green': case 'merging': return unmerged.length ? `${Q} verify --pr ${shellArg(String(unmerged[0]!.pr))} --train ${shellArg(n)}` : `${Q} train prune --train ${shellArg(n)}`;
+    case 'red': return `${Q} train bisect --train ${shellArg(n)} --spend-cap <usd>`;
+    case 'incomplete': return `${Q} train verdict --train ${shellArg(n)}`;
     case 'attributed': {
       const drop = loadBisect(n)?.outcome?.prs ?? [];
       const keep = t.slots.filter(s => !drop.includes(s.pr));
@@ -292,9 +294,9 @@ export function nextFor(t: TrainRecord): string {
     }
     case 'red-on-main': return `fix forward on main first, then ${Q} train build ${prsArgs(t.slots, t.explicit_order)}`;
     case 'unattributed': return loadBisect(n)?.outcome?.all_green && !attemptsOf(t).some(a => a.purpose === 'rebuild')
-      ? `${Q} train rebuild --train ${n}`
+      ? `${Q} train rebuild --train ${shellArg(n)}`
       : `route the red cases to a repair lane (GStack Minder); once the repair merges: ${Q} train build ${prsArgs(t.slots, t.explicit_order)}`;
-    default: return `${Q} train prune --train ${n}`;
+    default: return `${Q} train prune --train ${shellArg(n)}`;
   }
 }
 
@@ -370,21 +372,21 @@ function admitSlots(env: TrainEnv, pins: Array<{ pr: string; sha: string }>, dry
     const shipped = bindTrainReceipt(ctx.repoRoot, `refs/remotes/${env.remote}/${ctx.base}`, info.body, p.pr, [info.headRefOid], !!ready?.base_red);
     if (!shipped.ok) return outRefused({ code: shipped.code, message: shipped.message }, [shipped.line, ...(shipped.depthLine ? [shipped.depthLine] : []), ...(shipped.targetedLine ? [`${shipped.targetedLine} pr=${p.pr}`] : [])], `#${p.pr}'s lane runs /gstack-ship, then ${Q} ready --pr ${p.pr} --screen|--no-screen; then ${Q} train build --prs <pins>`, 'none');
     lines.push(`${shipped.targetedLine} pr=${p.pr}`);
-    if (!ready) return outRefused({ code: 'QUEUE_NOT_READY', message: `no READY receipt for #${p.pr} at ${info.headRefOid.slice(0, 12)} (local state or ${'refs/notes/gstack-trains'})` }, [], `the lane runs ${Q} ready --pr ${p.pr} --screen|--no-screen`, 'none');
+    if (!ready) return outRefused({ code: 'QUEUE_NOT_READY', message: `no READY receipt for #${p.pr} at ${info.headRefOid.slice(0, 12)} (local state or ${'refs/notes/gstack-trains'})` }, [], `the lane runs ${Q} ready --pr ${shellArg(p.pr)} --screen|--no-screen`, 'none');
     let screen = ready.screen;
     if (screen.choice === 'screen' && screen.run && slug === undefined) slug = repoSlug(ctx);
     const read = screen.choice === 'screen' && screen.run ? (slug ? screenVerdict(ctx, slug, screen.run) : { kind: 'unknown' as const, detail: 'the repository slug is unreadable' }) : null;
     if (read && screen.run && recordVerdict(ready.screen, read) && !dryRun) { ready.updated_at = nowIso(); persist(ctx.repoRoot, [ready], { remote: env.remote }); }
     if (read?.kind === 'red') {
-      return outRefused({ code: 'QUEUE_SCREEN_RED', message: `#${p.pr}'s screen run ${screen.run} is RED on ${read.red.join(', ') || 'its gate binding'} (${read.detail}); a red head is not seated` },
+      return outRefused({ code: 'QUEUE_SCREEN_RED', message: `#${clean(String(p.pr))}'s screen run ${screen.run} is RED on ${read.red.map(clean).join(', ') || 'its gate binding'} (${clean(read.detail)}); a red head is not seated` },
         [...lines, ...verdictLines(p.pr, screen.run!, read)], without ? `${Q} train build --prs ${without}` : 'none', 'none');
     }
     const wave = checkWavePin(env, p.pr, info);
     if (wave && 'failure' in wave) return outRefused(wave.failure, lines, without ? `${Q} train build --prs ${without} (or rebuild the wave: ${Q} wave status)` : `${Q} wave status`, 'none');
     if (wave) lines.push(...wave.lines);
-    if (read?.kind === 'not-run' || read?.kind === 'incomplete') { lines.push(`SCREEN: #${p.pr} ${read.detail}; counted as not-run, the slot rides unscreened`); screen = { ...screen, choice: 'no-screen' }; }
-    else if (read?.kind === 'unknown') lines.push(`SCREEN: #${p.pr} ${read.detail}; counted as screened, unverified`);
-    else if (read?.kind === 'green') lines.push(`SCREEN: #${p.pr} run ${screen.run} GREEN${read.flaky.length ? ` (flaky: ${read.flaky.join(', ')})` : ''}`);
+    if (read?.kind === 'not-run' || read?.kind === 'incomplete') { lines.push(`SCREEN: #${clean(String(p.pr))} ${clean(read.detail)}; counted as not-run, the slot rides unscreened`); screen = { ...screen, choice: 'no-screen' }; }
+    else if (read?.kind === 'unknown') lines.push(`SCREEN: #${clean(String(p.pr))} ${clean(read.detail)}; counted as screened, unverified`);
+    else if (read?.kind === 'green') lines.push(`SCREEN: #${clean(String(p.pr))} run ${screen.run} GREEN${read.flaky.length ? ` (flaky: ${read.flaky.map(clean).join(', ')})` : ''}`);
     else if (read?.kind === 'pending') lines.push(`SCREEN: #${p.pr} run ${screen.run} still running; counted as screened`);
     slots.push({ pr: p.pr, head: info.headRefOid, ready_at: ready.ready_at, screen, ...(ready.base_red ? { base_red: ready.base_red } : {}), ...(ready.fixes_base_red ? { fixes_base_red: ready.fixes_base_red } : {}), ...(wave ? { wave: { nonce: wave.wave.nonce, constituents: wave.wave.constituents.map(c => c.pr) } } : {}) });
   }
@@ -432,7 +434,7 @@ async function newTrain(env: TrainEnv, o: BuildOptions): Promise<{ t: TrainRecor
   if ('stoppedAt' in chain) {
     const without = order.train.filter(s => s.pr !== chain.stoppedAt);
     return outFailed({ code: 'QUEUE_TRAIN_CONFLICT', message: `#${chain.stoppedAt} conflicts with the prefix before it` }, [...lines,
-      `QUEUE_TRAIN_CONFLICT: train ${key.slice(0, 12)} stopped at #${chain.stoppedAt} (conflicts: ${chain.conflicts.join(', ')}) after merging ${chain.merged.map(p => '#' + p).join(',') || '(none)'}; nothing dispatched, no branch pushed; fix: ${Q} train build ${prsArgs(without, !!explicit)}`],
+      `QUEUE_TRAIN_CONFLICT: train ${clean(key.slice(0, 12))} stopped at #${clean(String(chain.stoppedAt))} (conflicts: ${chain.conflicts.map(clean).join(', ')}) after merging ${chain.merged.map(p => '#' + clean(String(p))).join(',') || '(none)'}; nothing dispatched, no branch pushed; fix: ${Q} train build ${prsArgs(without, !!explicit)}`],
     without.length ? `${Q} train build ${prsArgs(without, !!explicit)}` : 'none', 'none');
   }
   lines.push(`MERGE_CHECK: T1..T${order.train.length} merge clean onto ${env.ctx.base}@${baseSha.slice(0, 12)} (dry run in object storage; nothing pushed)`);
@@ -459,19 +461,19 @@ async function newTrain(env: TrainEnv, o: BuildOptions): Promise<{ t: TrainRecor
 
 export function frozenLines(f: NonNullable<ReturnType<typeof activeFreeze>>): string[] {
   return [
-    `QUEUE_TRAIN_FROZEN: train ${f.train} merged ${f.merged.map(p => '#' + p).join(',') || '(none)'}; main ${f.main.sha.slice(0, 12)} tree ${f.main.tree.slice(0, 12)}; backstop ${f.backstop ? `${f.backstop.state} run ${f.backstop.run ?? 'unknown'} (nonce ${f.backstop.nonce})` : 'not dispatched'}`,
-    `freeze: ${f.reason}; unmerged ${f.unmerged.map(u => '#' + u.pr).join(',') || '(none)'}; repair ${f.repair ? `#${f.repair.pr}@${f.repair.head.slice(0, 12)}` : 'none admitted'}`,
-    ...(f.unreadable?.length ? [`unreadable: ${f.unreadable.map(u => `#${u.pr}@${u.head.slice(0, 12)}`).join(', ')} (GitHub did not answer at the freeze; neither merged nor unmerged)`] : []),
+    `QUEUE_TRAIN_FROZEN: train ${clean(f.train)} merged ${f.merged.map(p => '#' + clean(String(p))).join(',') || '(none)'}; main ${clean(f.main.sha.slice(0, 12))} tree ${clean(f.main.tree.slice(0, 12))}; backstop ${f.backstop ? `${clean(f.backstop.state)} run ${f.backstop.run ?? 'unknown'} (nonce ${clean(f.backstop.nonce)})` : 'not dispatched'}`,
+    `freeze: ${clean(f.reason)}; unmerged ${f.unmerged.map(u => '#' + clean(String(u.pr))).join(',') || '(none)'}; repair ${f.repair ? `#${clean(String(f.repair.pr))}@${clean(f.repair.head.slice(0, 12))}` : 'none admitted'}`,
+    ...(f.unreadable?.length ? [`unreadable: ${f.unreadable.map(u => `#${clean(String(u.pr))}@${clean(u.head.slice(0, 12))}`).join(', ')} (GitHub did not answer at the freeze; neither merged nor unmerged)`] : []),
   ];
 }
 
 function describe(t: TrainRecord): string[] {
   return [
-    `TRAIN: ${t.nonce} state=${t.state} prs=${t.slots.map(s => '#' + s.pr).join(',')} head=${t.head} tree=${t.tree}`,
-    `base: origin/${t.base.ref}@${t.base.sha}`,
-    ...t.prefixes.map(p => `PREFIX: T${p.index} ${p.commit} tree=${p.tree}${p.pr ? ` (+#${p.pr})` : ' (main)'}`),
-    ...t.slots.map((s, i) => `SLOT: ${i + 1} #${s.pr} head=${s.head} ${s.screen.choice === 'screen' ? `screened (${s.screen.policy ?? 'narrow'}${s.screen.run ? `, run ${s.screen.run}` : ''})` : 'unscreened'} ready_at=${s.ready_at}${s.base_red ? ` conditional(fixer #${s.base_red.fixer})` : ''}${s.fixes_base_red ? ` FIXES_BASE_RED: ${s.fixes_base_red.join(',')}` : ''}`),
-    ...(t.gated ?? []).map(p => `GATED: T${p.index} ${p.ref} ${p.commit} tree=${p.tree}`),
+    `TRAIN: ${clean(t.nonce)} state=${clean(t.state)} prs=${t.slots.map(s => '#' + clean(String(s.pr))).join(',')} head=${clean(t.head)} tree=${clean(t.tree)}`,
+    `base: origin/${clean(t.base.ref)}@${clean(t.base.sha)}`,
+    ...t.prefixes.map(p => `PREFIX: T${p.index} ${clean(p.commit)} tree=${clean(p.tree)}${p.pr ? ` (+#${clean(String(p.pr))})` : ' (main)'}`),
+    ...t.slots.map((s, i) => `SLOT: ${i + 1} #${clean(String(s.pr))} head=${clean(s.head)} ${s.screen.choice === 'screen' ? `screened (${clean(s.screen.policy ?? 'narrow')}${s.screen.run ? `, run ${s.screen.run}` : ''})` : 'unscreened'} ready_at=${clean(s.ready_at)}${s.base_red ? ` conditional(fixer #${clean(String(s.base_red.fixer))})` : ''}${s.fixes_base_red ? ` FIXES_BASE_RED: ${s.fixes_base_red.map(clean).join(',')}` : ''}`),
+    ...(t.gated ?? []).map(p => `GATED: T${p.index} ${clean(p.ref)} ${clean(p.commit)} tree=${clean(p.tree)}`),
   ];
 }
 
@@ -630,13 +632,13 @@ export function trainStatus(ctx: QueueContext, o: { train?: string }): TrainOut 
         }
       }
       const view = slug && a.run && !a.outcome ? runView(ctx, slug, a.run.id) : null;
-      lines.push(`ATTEMPT: ${a.id} ${a.purpose} state=${a.state} nonce=${a.nonce} run=${a.run?.id ?? '-'}${view ? ` ${view.status}/${view.conclusion ?? '-'}` : ''} outcome=${a.outcome ?? '-'}`);
+      lines.push(`ATTEMPT: ${clean(a.id)} ${clean(a.purpose)} state=${clean(a.state)} nonce=${clean(a.nonce)} run=${a.run?.id ?? '-'}${view ? ` ${clean(view.status)}/${clean(view.conclusion ?? '-')}` : ''} outcome=${clean(a.outcome ?? '-')}`);
     }
     if (slug && !t.gated && (t.state === 'green' || t.state === 'merging')) {
       const c = checkRun(ctx, t.head, env.train.full_gate_check);
-      lines.push(`CHECK: ${env.train.full_gate_check} on ${t.head.slice(0, 12)}: ${c ? `${c.status}/${c.conclusion ?? '-'}` : 'missing'}`);
+      lines.push(`CHECK: ${clean(env.train.full_gate_check)} on ${clean(t.head.slice(0, 12))}: ${c ? `${clean(c.status)}/${clean(c.conclusion ?? '-')}` : 'missing'}`);
     }
-    lines.push(`NEXT(${t.nonce}): ${nextFor(t)}`);
+    lines.push(`NEXT(${clean(t.nonce)}): ${nextFor(t)}`);
   }
   if (!trains.length) lines.push('TRAIN: none live');
   const freeze = activeFreeze(env.repo.keys);

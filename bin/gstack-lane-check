@@ -14,6 +14,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { EXIT, exitTableHelp } from '../lib/headless-artifacts';
 import { laneCheck, renderLaneCheck } from '../crew/lib/lane-ownership';
+import { usableBase } from '../lib/default-base';
 import { resultLine } from '../lib/result-codes';
 
 const HELP = `gstack-lane-check — one owner per file across in-flight lanes
@@ -33,6 +34,7 @@ function main(argv: string[]): number {
   let base: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
+    if (['--planned', '--planned-file', '--branch', '--pr', '--base'].includes(a) && (argv[i + 1] === undefined || argv[i + 1]!.startsWith('-'))) { process.stderr.write(`gstack-lane-check: ${a} needs a value\n${HELP}\n`); return EXIT.usage; }
     if (a === '--planned') planned.push(...(argv[++i] ?? '').split(','));
     else if (a === '--planned-file') {
       const file = argv[++i];
@@ -48,6 +50,7 @@ function main(argv: string[]): number {
   if (branches.filter(Boolean).length === 0 && prs.length === 0) { process.stderr.write(`gstack-lane-check: name at least one --branch or --pr\n${HELP}\n`); return EXIT.usage; }
   const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: 15_000 });
   if (root.status !== 0) { process.stderr.write('gstack-lane-check: not inside a git repository\n'); return EXIT.usage; }
+  if (base !== undefined && !usableBase(base.replace(/^origin\//, ''))) { process.stderr.write(`gstack-lane-check: unusable --base ${JSON.stringify(base)}: is not a usable branch name (git check-ref-format refuses it)\n`); return EXIT.usage; }
   const check = laneCheck({ cwd: root.stdout.trim(), planned, branches: branches.filter(Boolean), prs, base });
   if (argv.includes('--json')) process.stdout.write(JSON.stringify(check) + '\n');
   else process.stdout.write(renderLaneCheck(check));

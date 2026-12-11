@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import { bunIsolationArgs } from '../lib/bun-isolation';
 import { validateReceipt } from '../lib/ship-receipt';
 import { lineDiff } from '../lib/autoplan-confirm';
-import { checkNoStop, notEli5Only, parseDiff, type NoStopRecord } from '../lib/no-stop';
+import { appendLedger, checkNoStop, ledgerPath, notEli5Only, parseDiff, readLedger, type NoStopRecord } from '../lib/no-stop';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const BIN = path.join(ROOT, 'bin', 'gstack-no-stop');
@@ -25,12 +25,59 @@ const TIMEOUT = diff('test/worker.test.ts', ["  test('drains', async () => { awa
 const check = (cls: string, d?: string, prior: NoStopRecord[] = []) => checkNoStop({ cls, reason: 'r', evidence: 'run 41715705702', prior, diff: d, root: ROOT });
 
 describe('lib/no-stop: what qualifies', () => {
+  test('readLedger refuses a torn ledger and malformed rows', () => {
+    const torn = path.join(tmp, 'torn-ledger.json');
+    fs.writeFileSync(torn, '[{"class":"autoplan-regate",');
+    expect(() => readLedger(torn)).toThrow(/unreadable/);
+    const mixed = path.join(tmp, 'mixed-ledger.json');
+    fs.writeFileSync(mixed, JSON.stringify([null, { class: 7, reason: 'r', evidence: 'e' }, { class: 'autoplan-regate', reason: 9, evidence: 'e' }, { class: 'autoplan-regate', reason: 'r', evidence: 'autoplan:run-9@gate_rev=1' }]));
+    expect(() => readLedger(mixed)).toThrow(/unreadable/);
+  });
+
+  test('checkNoStop refuses invisible characters in reason or evidence', () => {
+    expect(checkNoStop({ cls: 'pregate-flake-rerun', reason: 'bad\u202ereason', evidence: 'run-1', prior: [] }).ok).toBe(false);
+    expect(checkNoStop({ cls: 'pregate-flake-rerun', reason: 'ok', evidence: 'run-1', prior: [] }).ok).toBe(true);
+  });
+
+  test('readLedger refuses a non-array ledger; appendLedger respects a held lock and steals a stale one', () => {
+    const notArray = path.join(tmp, 'not-array-ledger.json');
+    fs.writeFileSync(notArray, '{"class":"autoplan-regate"}');
+    expect(() => readLedger(notArray)).toThrow(/unreadable/);
+    const locked = path.join(tmp, 'locked-ledger.json');
+    fs.writeFileSync(locked, '[]');
+    fs.writeFileSync(`${locked}.lock`, 'other-holder\n');
+    expect(() => appendLedger(locked, { class: 'autoplan-regate', reason: 'r', evidence: 'e' }, { lockWaitMs: 60 })).toThrow(/locked/);
+    const stale = path.join(tmp, 'stale-ledger.json');
+    fs.writeFileSync(stale, '[]');
+    fs.writeFileSync(`${stale}.lock`, 'dead-holder\n');
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(`${stale}.lock`, old, old);
+    expect(appendLedger(stale, { class: 'autoplan-regate', reason: 'r', evidence: 'e' }).length).toBe(1);
+    expect(() => appendLedger(stale, { class: 'autoplan-regate', reason: 'bad\nreason', evidence: 'e' })).toThrow(/invisible/);
+    const single = path.join(tmp, 'singleton-ledger.json');
+    appendLedger(single, { class: 'scoped-fix-check', reason: 'r', evidence: 'e' });
+    expect(() => appendLedger(single, { class: 'scoped-fix-check', reason: 'r2', evidence: 'e2' })).toThrow(/already/);
+    expect(fs.existsSync(`${stale}.lock`)).toBe(false);
+  });
+
   // Value: protects=the retired scoped-fix-check (fix-checks and their grants, GST-3562 part 4) never records a no-stop, so a
   //   stop after round 2 goes to the lane's Captain; fails_when=checkNoStop still accepts a docs-only or timeout-only round-2
   //   fix as scoped-fix-check while gstack-no-stop refuses it (#4826 final review); seam=lib/no-stop checkNoStop
   test('scoped-fix-check is retired: no diff qualifies, not even a docs-only or timeout-only one', () => {
     for (const d of [diff('docs/review-policy-notes.md', ['old wording'], ['new wording']), TIMEOUT, diff('lib/worker.ts', ['return a;'], ['return b;'])]) {
       expect(check('scoped-fix-check', d)).toMatchObject({ ok: false, reason: expect.stringContaining('removed with fix-check grants (GST-3562 part 4)') });
+    }
+  });
+
+  // Value: protects=no-stop records stay one line each so the ledger list and GATE_DISPOSITION lines cannot forge attestation-shaped lines;
+  //   fails_when=a reason/evidence with LF, CR or a line separator qualifies; why_new=the one-line rejection shipped without separator rows; seam=checkNoStop rows; no_claim=the bin record/import paths (covered separately)
+  test('a reason or evidence carrying a line break does not qualify', () => {
+    expect(checkNoStop({ cls: 'scoped-fix-check', reason: 'one\ntwo', evidence: 'run 1', prior: [], diff: TIMEOUT, root: ROOT })).toMatchObject({ ok: false, reason: expect.stringContaining('one line each') });
+    expect(checkNoStop({ cls: 'scoped-fix-check', reason: 'one\rtwo', evidence: 'run 1', prior: [], diff: TIMEOUT, root: ROOT })).toMatchObject({ ok: false });
+    expect(checkNoStop({ cls: 'scoped-fix-check', reason: 'r', evidence: 'run\n1', prior: [], diff: TIMEOUT, root: ROOT })).toMatchObject({ ok: false });
+    for (const c of ['\u2028', '\u2029', '\u0085', '\t', '\u0007']) {
+      expect(checkNoStop({ cls: 'scoped-fix-check', reason: 'a' + c + 'b', evidence: 'run 1', prior: [], diff: TIMEOUT, root: ROOT }).ok).toBe(false);
+      expect(checkNoStop({ cls: 'scoped-fix-check', reason: 'r', evidence: 'run' + c + '1', prior: [], diff: TIMEOUT, root: ROOT }).ok).toBe(false);
     }
   });
 
@@ -166,6 +213,17 @@ describe('gstack-no-stop record after a base merge and a restamp, and import', (
     expect(first).toMatch(/^NO_STOP: skipped 3 record\(s\): import takes only autoplan-regate records/m);
     expect(run('import', '--from', src).stdout).toMatch(/^NO_STOP: imported 0 record\(s\)/m);
     expect(JSON.parse(run('list', '--json').stdout).records.map((r: NoStopRecord) => r.class)).toEqual(['autoplan-regate']);
+    const lfSrc = path.join(tmp, 'run-no-stop-lf.json');
+    fs.writeFileSync(lfSrc, JSON.stringify([{ class: 'autoplan-regate', reason: 'one\ntwo', evidence: 'autoplan:run-2@gate_rev=1' }]));
+    expect(run('import', '--from', lfSrc).stdout).toMatch(/^NO_STOP: imported 0 record\(s\)/m);
+    const ledgerFile = ledgerPath(work)!;
+    const legacy = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
+    legacy.push({ class: 'autoplan-regate', reason: 'one\r\ntwo', evidence: 'autoplan:run-3@gate_rev=1' });
+    fs.writeFileSync(ledgerFile, JSON.stringify(legacy));
+    const listedRun = run('list');
+    expect(listedRun.status).not.toBe(0);
+    expect(listedRun.stdout).not.toContain('autoplan:run-3');
+    expect(listedRun.stderr).toContain('unreadable');
   });
 });
 

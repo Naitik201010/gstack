@@ -40,6 +40,8 @@ const HELP = `gstack-ship-policy — the repo ship policy (docs/ship-policy.md)
 ${exitTableHelp()}`;
 
 function flag(args: string[], name: string): string | undefined {
+  const eq = args.find(a => a.startsWith(`${name}=`));
+  if (eq) return eq.slice(name.length + 1);
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 }
@@ -111,7 +113,7 @@ function main(argv: string[]): number {
       if (minReader) process.stdout.write(`MIN_READER: gstack ${minReader} (every lane that reads this policy needs at least this version)\n`);
       return loaded.errors.length ? EXIT.fail : EXIT.ok;
     }
-    process.stdout.write(renderEffective(loaded, { base: flag(rest, '--base') ?? resolveBaseBranch(root) }));
+    process.stdout.write(renderEffective(loaded, { base: resolveBaseBranch(root, flag(rest, '--base')) }));
     return loaded.errors.length ? EXIT.fail : EXIT.ok;
   }
 
@@ -157,4 +159,4 @@ function main(argv: string[]): number {
   return usage(`unknown command ${cmd}`);
 }
 
-process.exitCode = main(process.argv.slice(2));
+try { process.exitCode = main(process.argv.slice(2)); } catch (e) { process.stderr.write(`gstack-ship-policy: ${e instanceof Error ? e.message : String(e)}\n`); process.exitCode = EXIT.usage; }

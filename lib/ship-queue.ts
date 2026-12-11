@@ -26,6 +26,7 @@
  *   gate-ahead  crew/lib/ship-queue-gate.ts.
  */
 import * as fs from 'node:fs';
+import { shellArg } from './run-evidence';
 import * as path from 'node:path';
 import type { PregateFile } from './headless-artifacts';
 import { mirrorGap, pregateMirrorPath, readPregateFile, verifyPregate, PREGATE_OUT_REL } from './pregate/index';
@@ -53,7 +54,7 @@ const fail = (failure: QueueFailure, lines: string[], run: string): StepOutput =
 
 export function loadBasePolicy(ctx: QueueContext): LoadedPolicy | QueueFailure {
   const loaded = loadPolicyFromBase(ctx.repoRoot, ctx.base);
-  if (isUnavailable(loaded)) return { code: 'POLICY_SOURCE_UNAVAILABLE', message: `policy source unavailable (${loaded.detail})`, fix: `git fetch origin ${ctx.base} --depth=1` };
+  if (isUnavailable(loaded)) return { code: 'POLICY_SOURCE_UNAVAILABLE', message: `policy source unavailable (${loaded.detail})`, fix: `git fetch origin ${shellArg(ctx.base)} --depth=1` };
   if (loaded.errors.length) return { code: loaded.errors[0]!.code, message: `${loaded.source.label}: ${loaded.errors[0]!.message} at ${loaded.errors[0]!.path}` };
   return loaded;
 }
@@ -181,13 +182,14 @@ export function replacedCancels<T extends CheckRun & { conclusion?: unknown }>(r
  * item 7). It only warns: the verdict is latestRunPerName's. A rerun in the same suite prints nothing.
  */
 function supersededLines(runs: Array<Record<string, unknown>>, judged: Array<Record<string, unknown>>): string[] {
+  const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
   const winners = new Map(judged.map(r => [checkKey(r), r] as const).filter(([k]) => k !== null));
   return runs.flatMap(r => {
     const key = checkKey(r);
     const by = key === null ? undefined : winners.get(key);
     if (!by || by === r || r.status !== 'completed' || PASSING.includes(String(r.conclusion))) return [];
     if (by.status !== 'completed' || !PASSING.includes(String(by.conclusion)) || suiteOf(r) === suiteOf(by)) return [];
-    return [`CI_SUPERSEDED: ${String(r.name)} red run ${String(r.id ?? '?')} replaced by ${String(by.id ?? '?')} (suite ${suiteOf(r) || '?'} → ${suiteOf(by) || '?'})`];
+    return [`CI_SUPERSEDED: ${clean(String(r.name))} red run ${String(r.id ?? '?')} replaced by ${String(by.id ?? '?')} (suite ${clean(suiteOf(r)) || '?'} → ${clean(suiteOf(by)) || '?'})`];
   });
 }
 
@@ -259,7 +261,7 @@ export function ciAtHead(ctx: QueueContext, sha: string): { line: string; green:
  */
 function conflictHint(mergeable: unknown, ci: { green: boolean; none: boolean }, branch: string | undefined, fork: boolean, head: string): string | null {
   if (mergeable !== 'CONFLICTING') return null;
-  const ref = branch && /^[\w.][\w./-]*$/.test(branch) ? `--ref ${branch}` : '--ref <branch>';
+  const ref = branch ? `--ref ${shellArg(branch)}` : '--ref <branch>';
   if (ci.none && fork) return `ci-hint: PR conflicts with the base (no merge ref, so pull_request CI did not run on ${head.slice(0, 12)}) and its head is on a fork, so the free workflows cannot be dispatched here; the coordinator decides (advisory)`;
   if (ci.none) return `ci-hint: PR conflicts with the base (no merge ref, so pull_request CI did not run on ${head.slice(0, 12)}); dispatch the free workflows on the branch (gh workflow run free-tests.yml ${ref} && gh workflow run windows-smoke.yml ${ref}), clear each lane pregate names with a run of that lane's own workflow (gstack-pregate clear --remote <workflow.yml/job> --run-url <that workflow's run>; a run of another workflow is refused), then rerun ready (advisory)`;
   if (ci.green) return `ci-hint: PR conflicts with the base (no merge ref); the runs at ${head.slice(0, 12)} were not pull_request runs (dispatched on the branch, or push-triggered), and they count (advisory)`;
@@ -288,7 +290,7 @@ function gateLine(policy: LoadedPolicy, attempt: AttemptRecord | null): string {
 export function refreshBase(ctx: QueueContext): QueueFailure | null {
   const fetched = git(ctx.repoRoot, ['fetch', '--no-tags', '-q', 'origin', `+refs/heads/${ctx.base}:refs/remotes/origin/${ctx.base}`]);
   if (fetched.ok) return null;
-  return { code: 'QUEUE_BASE_UNFETCHED', message: `cannot fetch origin/${ctx.base} (${fetched.err.trim().split('\n')[0]?.slice(0, 200) ?? ''}); ready reads the policy and checks the receipt against the current base, never a ref it did not refresh`, fix: `fix the fetch (git fetch origin ${ctx.base}), then rerun ready` };
+  return { code: 'QUEUE_BASE_UNFETCHED', message: `cannot fetch origin/${ctx.base} (${fetched.err.trim().split('\n')[0]?.slice(0, 200) ?? ''}); ready reads the policy and checks the receipt against the current base, never a ref it did not refresh`, fix: `fix the fetch (git fetch origin ${shellArg(ctx.base)}), then rerun ready` };
 }
 
 /**
@@ -433,7 +435,7 @@ export function ready(ctx: QueueContext, o: { pr: string; pregate?: string; gate
     const remote = ctx.remote ?? 'origin';
     const p = persist(ctx.repoRoot, [{ schema: 1, kind: 'ready', repo_key: repo.key, pr: o.pr, head, base_sha: baseSha, ready_at: now, screen: { choice: 'no-screen', policy: null, nonce: null, run: null, merge_sha: null }, updated_at: now, ...(plan.record ? { plan: plan.record } : {}), ...(gates?.noteRows?.length ? { gate_dispositions: gates.noteRows } : {}) }], { remote });
     lines.push(`READY_RECEIPT: ${readyPath(repo.key, o.pr, head)} (${p.detail})`);
-    if (!p.pushed) return fail({ ...readyNoteUnpushed(o.pr, head, remote, p.detail), fix: `fix the notes push to ${remote} (the READY_RECEIPT line ends with its error), then rerun gstack-ship-queue ready --pr ${o.pr} with the same flags` }, lines, run);
+    if (!p.pushed) return fail({ ...readyNoteUnpushed(o.pr, head, remote, p.detail), fix: `fix the notes push to ${remote} (the READY_RECEIPT line ends with its error), then rerun gstack-ship-queue ready --pr ${shellArg(o.pr)} with the same flags` }, lines, run);
   }
   return { ok: true, lines, run };
 }
@@ -461,7 +463,7 @@ function stampPreflight(ctx: QueueContext, o: StampOptions, policy: LoadedPolicy
   const dirty = git(ctx.repoRoot, ['status', '--porcelain', '--untracked-files=no']).out;
   if (dirty) return { code: 'QUEUE_PROOF_MISSING', message: `uncommitted tracked changes (${dirty.split('\n').map(l => l.slice(3)).slice(0, 8).join(', ')}); commit or stash them first` };
   const baseSha = git(ctx.repoRoot, ['rev-parse', '--verify', '--quiet', `origin/${ctx.base}^{commit}`]).out;
-  if (!baseSha) return { code: 'POLICY_SOURCE_UNAVAILABLE', message: `origin/${ctx.base} is not a resolvable commit`, fix: `git fetch origin ${ctx.base}` };
+  if (!baseSha) return { code: 'POLICY_SOURCE_UNAVAILABLE', message: `origin/${ctx.base} is not a resolvable commit`, fix: `git fetch origin ${shellArg(ctx.base)}` };
   if (!baseSha.startsWith(o.expectBase)) return { code: 'QUEUE_STALE', message: `base moved: expected ${o.expectBase}, origin/${ctx.base} is ${baseSha}` };
   const pre = treeReceipt(ctx, policy, gated, head);
   if ('message' in pre) return pre;
@@ -573,7 +575,7 @@ export function stamp(ctx: QueueContext, o: StampOptions): StepOutput {
   return {
     ok: true, run,
     lines: [line, ...journal.stages.map(s => `stage ${s.name}: ${s.status} (${s.detail})`), `receipt-file: ${path.relative(ctx.repoRoot, receiptFile)}`,
-      `next: push ${head.slice(0, 12)} (this command never pushes), wait for CI on it, then gstack-ship-queue ready --pr ${o.pr}; the coordinator runs gstack-ship-queue verify --pr ${o.pr} --gated ${gated} --receipt ${digest}`],
+      `next: push ${head.slice(0, 12)} (this command never pushes), wait for CI on it, then gstack-ship-queue ready --pr ${shellArg(o.pr)}; the coordinator runs gstack-ship-queue verify --pr ${shellArg(o.pr)} --gated ${gated} --receipt ${digest}`],
   };
 }
 

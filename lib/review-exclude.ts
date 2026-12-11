@@ -28,6 +28,7 @@
  * with REVIEW_DIFF_UNREADABLE when git fails, before it writes a manifest or a brief.
  */
 import { spawnSync } from './spawn-sync';
+import { shellArg } from './run-evidence';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -498,7 +499,7 @@ export function reviewExclude(i: ExcludeInput): Exclusion {
   const source = `${i.ref}@${i.baseSha.slice(0, 12)}`;
   const base = i.ref.replace(/^origin\//, '');
   if (load.errors.length) {
-    return { state: 'refused', code: 'POLICY_INVALID', lines: load.errors.map(e => `${i.context}: the base policy ${source}:${SHIP_POLICY_PATH} does not validate, so its review_exclude_paths cannot be read (${e.path || SHIP_POLICY_PATH}: ${e.message}); fix: run ` + '`' + `gstack-ship-policy validate --policy-from base --base ${base}` + '`' + ` and fix the file on ${base} with its own PR; nothing was planned (${e.code})`) };
+    return { state: 'refused', code: 'POLICY_INVALID', lines: load.errors.map(e => `${i.context}: the base policy ${source}:${SHIP_POLICY_PATH} does not validate, so its review_exclude_paths cannot be read (${e.path || SHIP_POLICY_PATH}: ${e.message}); fix: run ` + '`' + `gstack-ship-policy validate --policy-from base --base ${shellArg(base)}` + '`' + ` and fix the file on ${base} with its own PR; nothing was planned (${e.code})`) };
   }
   if (load.setAside) return { state: 'fallback', source, errors: load.setAside.map(e => `${e.path}: ${e.message}`) };
   const patterns = load.policy.review_exclude_paths;
@@ -506,9 +507,9 @@ export function reviewExclude(i: ExcludeInput): Exclusion {
   const example = (s: string, f: string, body: string) => contractExample(patternSet, s, f, body);
   if (!patterns.length) { const head = headPatterns(i); return head.length ? { state: 'head-only', patterns: head, source } : { state: 'none' }; }
   const sel = select(i, patterns);
-  if ('error' in sel) return { state: 'refused', code: 'REVIEW_DIFF_UNREADABLE', lines: [`${i.context}: git could not list the files review_exclude_paths matches (${sel.error}); fix: git fetch origin ${base}, then rerun once; nothing was planned (REVIEW_DIFF_UNREADABLE)`] };
+  if ('error' in sel) return { state: 'refused', code: 'REVIEW_DIFF_UNREADABLE', lines: [`${i.context}: git could not list the files review_exclude_paths matches (${sel.error}); fix: git fetch origin ${shellArg(base)}, then rerun once; nothing was planned (REVIEW_DIFF_UNREADABLE)`] };
   const declared = declaredContent(i, patterns, load.policy.review_content_patterns);
-  if (!declared) return { state: 'refused', code: 'REVIEW_DIFF_UNREADABLE', lines: [`${i.context}: git could not list the files review_content_patterns matches; fix: git fetch origin ${base}, then rerun once; nothing was planned (REVIEW_DIFF_UNREADABLE)`] };
+  if (!declared) return { state: 'refused', code: 'REVIEW_DIFF_UNREADABLE', lines: [`${i.context}: git could not list the files review_content_patterns matches; fix: git fetch origin ${shellArg(base)}, then rerun once; nothing was planned (REVIEW_DIFF_UNREADABLE)`] };
   const unread = new Set<string>();
   const native = new Set<string>();
   const claimed = i.perPath.filter(e => e.binary && sel.files.has(e.path)).map(e => e.path);
@@ -657,6 +658,7 @@ function excerptOf(out: string, specs: readonly string[]): { text: string; whole
  * section joins `text` and its item is listed in `whole` for the caller's keep command.
  */
 export function readSelection(root: string, diffBase: string, pathspecs: readonly string[], keep: readonly string[] = [], excerpt: readonly string[] = [], timeoutMs = REVIEW_DIFF_TIMEOUT_MS, head?: string): ReaderDiff {
+  if (typeof diffBase !== 'string' || !diffBase || diffBase.startsWith('-') || diffBase.startsWith('+') || diffBase.startsWith('=') || diffBase.includes(':') || diffBase.includes('..') || diffBase.includes('@') || /[~^]/.test(diffBase) || /[\s\u0000-\u001f\u007f-\u009f]/.test(diffBase)) return { ok: false, reason: 'git-exit', exit: null, stderr: 'unusable diff base', timeoutMs };
   let text = '';
   let raw = '';
   let full = false;
@@ -768,7 +770,7 @@ export function unreadableLine(context: string, reader: string, d: Extract<Reade
   fs.writeFileSync(log, redact(d.stderr), { mode: 0o600 });
   const first = redact(d.stderr.split('\n').find(l => l.trim()) ?? '').trim().slice(0, 200);
   const fix = d.reason === 'timeout' ? `rerun once unchanged; if it times out again, split the PR or exclude its largest data folders on ${base}`
-    : d.exit === 128 ? `git fetch origin ${base}, then rerun once` : 'stop and ask a person: git failed in a way a rerun does not repair';
+    : d.exit === 128 ? `git fetch origin ${shellArg(base)}, then rerun once` : 'stop and ask a person: git failed in a way a rerun does not repair';
   return `${context}: git could not read the reader's diff (reader=${reader} reason=${d.reason} exit=${d.exit ?? 'none'} timeout_ms=${d.timeoutMs} base=${diffBase.slice(0, 12)} stderr=${JSON.stringify(first)} log=${log}); fix: ${fix}; nothing else was written (REVIEW_DIFF_UNREADABLE)`;
 }
 

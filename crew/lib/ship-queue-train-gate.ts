@@ -18,12 +18,14 @@
  * red on exactly those cases and nothing else.
  */
 import { spawn } from 'node:child_process';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { awaitNonceRun, listDispatchRuns, makeNonce, runForNonce } from '../../scripts/eval-bg';
+import { shellArg } from '../../lib/run-evidence';
 import { scriptInvocation } from '../../lib/script-invocation';
 import type { ShipReceipt } from '../../lib/headless-artifacts';
 import { extractReceipt, placeReceipt } from '../../lib/ship-receipt';
@@ -92,9 +94,9 @@ export function baseRedAdmission(slots: TrainSlot[], generic: boolean, explicit:
   for (const s of conditional) {
     if (s === fixer) return { code: 'QUEUE_TRAIN_BASE_RED', message: `#${s.pr} is conditional and declares FIXES_BASE_RED; a fixer's own head must be green` };
     if (!fixer || s.base_red!.fixer !== fixer.pr) return { code: 'QUEUE_TRAIN_BASE_RED', message: `#${s.pr} is conditional on fixer #${s.base_red!.fixer}, which is not in this train at slot 1 with FIXES_BASE_RED` };
-    if (!(Date.parse(s.base_red!.expires_at) >= Date.parse(nowIso()))) return { code: 'QUEUE_TRAIN_BASE_RED', message: `#${s.pr}'s base-red condition expired at ${s.base_red!.expires_at}; its lane classifies again` };
+    if (!(Date.parse(s.base_red!.expires_at) >= Date.parse(nowIso()))) return { code: 'QUEUE_TRAIN_BASE_RED', message: `#${clean(String(s.pr))}'s base-red condition expired at ${clean(s.base_red!.expires_at)}; its lane classifies again` };
   }
-  return { slots: order, lines: [`BASE_RED: fixer #${fixer!.pr} at slot 1 (FIXES_BASE_RED: ${fixer!.fixes_base_red!.join(', ')}); conditional ${conditional.map(s => '#' + s.pr).join(', ') || '(none)'}; every prefix is gated with nothing excluded`] };
+  return { slots: order, lines: [`BASE_RED: fixer #${clean(String(fixer!.pr))} at slot 1 (FIXES_BASE_RED: ${fixer!.fixes_base_red!.map(clean).join(', ')}); conditional ${conditional.map(s => '#' + clean(String(s.pr))).join(', ') || '(none)'}; every prefix is gated with nothing excluded`] };
 }
 
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n');
@@ -270,14 +272,14 @@ async function dispatchWorkflows(env: TrainEnv, slug: string, t: TrainRecord, un
       const a = reuse ?? newAttempt(t, u, p, nonce, { nonce });
       t.attempts.push(a.id);
       save(env, t, a);
-      if (reuse) { lines.push(`REUSED: T0 ${u.workflow} ${a.detail}`); continue; }
+      if (reuse) { lines.push(`REUSED: T0 ${shellArg(u.workflow)} ${clean(a.detail ?? '')}`); continue; }
       const sent = env.ctx.gh(['workflow', 'run', u.workflow, '--repo', slug, '--ref', p.ref, '-f', `nonce=${a.nonce}`]).ok;
       const found = sent ? await awaitNonceRun(u.workflow, a.nonce, exec, slug) : null;
       a.state = found ? 'dispatched' : 'unknown';
       a.run = found ? { id: found.databaseId, url: found.url } : null;
       effect(t, `gate ${u.gate} ${u.workflow} on T${p.index}: ${found ? `run ${found.databaseId}` : 'dispatch unconfirmed'} (nonce ${a.nonce})`);
       save(env, t, a);
-      lines.push(`DISPATCH: ${u.workflow} on ${p.ref} ${found ? `run ${found.databaseId}` : 'unconfirmed'} nonce ${a.nonce}`);
+      lines.push(`DISPATCH: ${shellArg(u.workflow)} on ${clean(p.ref)} ${found ? `run ${found.databaseId}` : 'unconfirmed'} nonce ${clean(a.nonce)}`);
       if (serial) break;
     }
   }
@@ -305,17 +307,20 @@ function commandLive(a: AttemptRecord, g: TrainGate | undefined): boolean {
 function trainLease(t: TrainRecord): { release: () => void } | QueueFailure {
   const file = path.join(trainDir(t.nonce), 'gate.lock');
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mine = JSON.stringify({ pid: process.pid, host: os.hostname() });
+  const releaseIfMine = (raw: string) => { try { if (fs.readFileSync(file, 'utf8') === raw) fs.rmSync(file, { force: true }); } catch { /* already gone */ } };
   for (let i = 0; i < 2; i++) {
     try {
-      fs.writeFileSync(file, JSON.stringify({ pid: process.pid, host: os.hostname() }), { flag: 'wx' });
-      return { release: () => fs.rmSync(file, { force: true }) };
+      fs.writeFileSync(file, mine, { flag: 'wx' });
+      return { release: () => releaseIfMine(mine) };
     } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
     let o: { pid?: unknown; host?: unknown } | null = null;
-    try { o = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { o = null; }
+    let raw = '';
+    try { raw = fs.readFileSync(file, 'utf8'); o = JSON.parse(raw); } catch { o = null; }
     const age = Date.now() - (fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0);
     const held = !o ? age < 10_000 : o.host === os.hostname() ? pidAlive(o.pid) : age < 6 * 3600_000;
     if (held) return { code: 'QUEUE_TRAIN_PENDING', message: `another train build or verdict (process ${String(o?.pid ?? '?')} on ${String(o?.host ?? '?')}) holds ${file}; nothing read or sent` };
-    fs.rmSync(file, { force: true });
+    releaseIfMine(raw);
   }
   return { code: 'QUEUE_TRAIN_PENDING', message: `${file} changed hands twice while this process waited; nothing read or sent` };
 }
@@ -370,7 +375,7 @@ async function settleCommand(env: TrainEnv, t: TrainRecord, a: AttemptRecord, g:
   Object.assign(a, { state: 'completed', outcome: r.outcome, detail: r.detail, tree: r.tree, red_cases: r.outcome === 'RED' ? [`command:${a.gate}`] : [] });
   effect(t, `gate ${a.gate} command on T${p.index}: ${r.outcome}`);
   save(env, t, a);
-  lines.push(`COMMAND: gate ${a.gate} on T${p.index} ${r.outcome} (${r.detail})`);
+  lines.push(`COMMAND: gate ${a.gate} on T${p.index} ${r.outcome} (${clean(r.detail)})`);
 }
 
 /** Run every command unit that has no finished attempt, all prefixes in parallel, under one spend cap per command gate across every prefix of the train. */
@@ -385,7 +390,7 @@ async function runCommands(env: TrainEnv, t: TrainRecord, units: GateUnit[], lin
     for (const p of t.gated!) {
       if (unitAttempt(attemptsOf(t), u, p.index)?.state === 'completed') continue;
       const reuse = p.index === 0 ? reusedT0(env, t, u, g) : null;
-      if (reuse) { t.attempts.push(reuse.id); save(env, t, reuse); lines.push(`REUSED: T0 command ${reuse.detail}`); continue; }
+      if (reuse) { t.attempts.push(reuse.id); save(env, t, reuse); lines.push(`REUSED: T0 command ${clean(reuse.detail ?? '')}`); continue; }
       if (commandSpend(t, u.gate) + price > g.spend_cap_usd) {
         await Promise.all(jobs);
         return { code: 'QUEUE_TRAIN_SPEND_CAP', message: `gate ${u.gate}'s run on T${p.index} reserves $${price.toFixed(2)}; with $${commandSpend(t, u.gate).toFixed(2)} reserved, this train would pass the gate's cap $${g.spend_cap_usd.toFixed(2)}` };
@@ -406,17 +411,17 @@ async function runCommands(env: TrainEnv, t: TrainRecord, units: GateUnit[], lin
 export async function advanceGeneric(env: TrainEnv, t: TrainRecord, lines: string[], describe: (t: TrainRecord) => string[]): Promise<TrainOut> {
   const run = trainFile(t.nonce);
   const slug = repoSlug(env.ctx);
-  if (!slug) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, lines, `${Q} train build --train ${t.nonce}`, run);
+  if (!slug) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, lines, `${Q} train build --train ${shellArg(t.nonce)}`, run);
   const lease = trainLease(t);
-  if ('code' in lease) return outPending(lease, lines, `${Q} train build --train ${t.nonce} (once that process finishes)`, run);
+  if ('code' in lease) return outPending(lease, lines, `${Q} train build --train ${shellArg(t.nonce)} (once that process finishes)`, run);
   try {
     Object.assign(t, loadTrain(t.nonce) ?? {});
     const pushed = pushPrefixes(env, t);
-    if (pushed) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: pushed }, lines, `${Q} train build --train ${t.nonce}`, run);
+    if (pushed) return outRefused({ code: 'QUEUE_PROOF_MISSING', message: pushed }, lines, `${Q} train build --train ${shellArg(t.nonce)}`, run);
     const units = gateUnits(env.train.gates!);
     if (t.verdict) return outOk([...lines, ...describe(t), `VERDICT: ${t.verdict.kind.toUpperCase()} (settled; nothing dispatched)`], genericNext(t), run);
     const live = attemptsOf(t).find(a => commandLive(a, env.train.gates![a.gate ?? -1]));
-    if (live) return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `command run ${live.id} is still running under process ${live.owner!.pid} on ${live.owner!.host}` }, lines, `${Q} train verdict --train ${t.nonce} (once that run finishes)`, run);
+    if (live) return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `command run ${live.id} is still running under process ${live.owner!.pid} on ${live.owner!.host}` }, lines, `${Q} train verdict --train ${shellArg(t.nonce)} (once that run finishes)`, run);
     reconcile(env, slug, t);
     const unsent = await dispatchWorkflows(env, slug, t, units, lines);
     const capped = unsent ? null : await runCommands(env, t, units, lines);
@@ -424,7 +429,7 @@ export async function advanceGeneric(env: TrainEnv, t: TrainRecord, lines: strin
     save(env, t);
     if (unsent) return outRefused(unsent, [...lines, ...describe(t)], `run ${Q} train doctor and fix the workflow on the base branch, then build a new train on the new main: ${Q} train build ${prsArgs(t.slots, t.explicit_order)}`, run);
     if (capped) return outRefused(capped, [...lines, ...describe(t)], `raise the gate's spend_cap_usd (or lower its timeout_sec) on the base branch, then build a new train on the new main: ${Q} train build ${prsArgs(t.slots, t.explicit_order)}`, run);
-    return outOk([...lines, ...describe(t), `GATES: ${units.length} unit(s) on ${t.gated!.length} prefix(es); record: ${run}`], `${Q} train verdict --train ${t.nonce}`, run);
+    return outOk([...lines, ...describe(t), `GATES: ${units.length} unit(s) on ${t.gated!.length} prefix(es); record: ${run}`], `${Q} train verdict --train ${shellArg(t.nonce)}`, run);
   } finally { lease.release(); }
 }
 
@@ -496,29 +501,29 @@ const VERDICT_STATE = { green: 'green', attributed: 'attributed', 'red-on-main':
 function verdictFailure(t: TrainRecord, v: GenericVerdict): QueueFailure {
   if (v.kind === 'attributed') {
     return t.slots[0]?.fixes_base_red?.length && v.culprit === t.slots[0]!.pr && t.slots.some(s => s.base_red)
-      ? { code: 'QUEUE_TRAIN_BASE_RED', message: `fixer #${v.culprit}'s prefix T1 is red (${t.gated![1]!.red.join(', ')}); its conditional PRs cannot ride without it` }
-      : { code: 'QUEUE_TRAIN_RED', message: `T${v.landable + 1} is the first red prefix after a green one: #${v.culprit} is held${v.landable ? `; slots 1..${v.landable} may land` : ''}` };
+      ? { code: 'QUEUE_TRAIN_BASE_RED', message: `fixer #${clean(String(v.culprit))}'s prefix T1 is red (${t.gated![1]!.red.map(clean).join(', ')}); its conditional PRs cannot ride without it` }
+      : { code: 'QUEUE_TRAIN_RED', message: `T${v.landable + 1} is the first red prefix after a green one: #${clean(String(v.culprit))} is held${v.landable ? `; slots 1..${v.landable} may land` : ''}` };
   }
   if (v.kind === 'red-on-main') {
     const fixes = t.slots[0]?.fixes_base_red;
-    return { code: 'QUEUE_TRAIN_RED_ON_MAIN', message: `T0 (main ${t.base.sha.slice(0, 12)}) is red on ${t.gated![0]!.red.join(', ') || 'its gate'}${fixes?.length ? `, not exactly slot 1's FIXES_BASE_RED (${fixes.join(', ')})` : ''}` };
+    return { code: 'QUEUE_TRAIN_RED_ON_MAIN', message: `T0 (main ${clean(t.base.sha.slice(0, 12))}) is red on ${t.gated![0]!.red.map(clean).join(', ') || 'its gate'}${fixes?.length ? `, not exactly slot 1's FIXES_BASE_RED (${fixes.map(clean).join(', ')})` : ''}` };
   }
   if (v.kind === 'unattributed') return { code: 'QUEUE_TRAIN_UNATTRIBUTED', message: 'a red prefix is followed by a green one, so no slot is the culprit; a generic train gets no unchanged rebuild' };
-  return { code: 'QUEUE_TRAIN_INCOMPLETE', message: `a prefix gate is incomplete: ${t.gated!.find(p => p.outcome === 'INCOMPLETE')?.detail ?? 'see the PREFIX lines'}` };
+  return { code: 'QUEUE_TRAIN_INCOMPLETE', message: `a prefix gate is incomplete: ${clean(t.gated!.find(p => p.outcome === 'INCOMPLETE')?.detail ?? 'see the PREFIX lines')}` };
 }
 
 /** `train verdict` for a generic train: read every run, settle reruns, then classify the prefixes. */
 export function genericVerdict(env: TrainEnv, t: TrainRecord): TrainOut {
   const run = trainFile(t.nonce);
   const slug = repoSlug(env.ctx);
-  if (!slug) return outPending({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, [], `${Q} train verdict --train ${t.nonce}`, run);
+  if (!slug) return outPending({ code: 'QUEUE_PROOF_MISSING', message: 'gh repo view could not name the repository' }, [], `${Q} train verdict --train ${shellArg(t.nonce)}`, run);
   if (!t.verdict) {
     const lease = trainLease(t);
-    if ('code' in lease) return outPending(lease, [], `${Q} train verdict --train ${t.nonce} (once that process finishes)`, run);
+    if ('code' in lease) return outPending(lease, [], `${Q} train verdict --train ${shellArg(t.nonce)} (once that process finishes)`, run);
     try {
       Object.assign(t, loadTrain(t.nonce) ?? {});
       const live = t.verdict ? null : attemptsOf(t).find(a => commandLive(a, env.train.gates![a.gate ?? -1]));
-      if (live) return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `command run ${live.id} is still running under process ${live.owner!.pid} on ${live.owner!.host}; nothing read or saved` }, [], `${Q} train verdict --train ${t.nonce} (once that run finishes)`, run);
+      if (live) return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `command run ${live.id} is still running under process ${live.owner!.pid} on ${live.owner!.host}; nothing read or saved` }, [], `${Q} train verdict --train ${shellArg(t.nonce)} (once that run finishes)`, run);
       if (!t.verdict) {
         reconcile(env, slug, t);
         for (const a of attemptsOf(t)) {
@@ -534,15 +539,15 @@ export function genericVerdict(env: TrainEnv, t: TrainRecord): TrainOut {
     } finally { lease.release(); }
   }
   const lines = [
-    ...t.gated!.map(p => `PREFIX: T${p.index} ${p.outcome ?? 'PENDING'} ${p.commit.slice(0, 12)} ${p.ref}${p.red.length ? ` red=${p.red.join(',')}` : ''}${p.detail ? ` (${p.detail})` : ''}`),
-    ...attemptsOf(t).filter(a => a.flaky?.length).map(a => `FLAKY: T${a.prefixes[0]} ${a.workflow} ${a.flaky!.join(', ')} (run ${a.run?.id ?? '-'}; flake recorded on ${a.id})`),
+    ...t.gated!.map(p => `PREFIX: T${p.index} ${clean(p.outcome ?? 'PENDING')} ${clean(p.commit.slice(0, 12))} ${clean(p.ref)}${p.red.length ? ` red=${p.red.map(clean).join(',')}` : ''}${p.detail ? ` (${clean(p.detail)})` : ''}`),
+    ...attemptsOf(t).filter(a => a.flaky?.length).map(a => `FLAKY: T${a.prefixes[0]} ${clean(a.workflow)} ${a.flaky!.map(clean).join(', ')} (run ${a.run?.id ?? '-'}; flake recorded on ${clean(a.id)})`),
   ];
   const v = t.verdict;
   if (!v) {
     const waiting = t.gated!.some(p => /not dispatched/.test(p.detail ?? ''));
-    return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `prefix gates still running${waiting ? ' or waiting for their serial turn' : ''}` }, lines, waiting ? `${Q} train build --train ${t.nonce}` : `${Q} train verdict --train ${t.nonce}`, run);
+    return outPending({ code: 'QUEUE_TRAIN_PENDING', message: `prefix gates still running${waiting ? ' or waiting for their serial turn' : ''}` }, lines, waiting ? `${Q} train build --train ${shellArg(t.nonce)}` : `${Q} train verdict --train ${shellArg(t.nonce)}`, run);
   }
-  lines.push(`VERDICT: ${v.kind.toUpperCase()} train ${t.nonce} landable=${v.landable}/${t.slots.length}${v.culprit ? ` culprit=#${v.culprit}` : ''}`);
+  lines.push(`VERDICT: ${clean(v.kind.toUpperCase())} train ${clean(t.nonce)} landable=${v.landable}/${t.slots.length}${v.culprit ? ` culprit=#${clean(String(v.culprit))}` : ''}`);
   return v.kind === 'green' ? outOk(lines, genericNext(t), run) : outFailed(verdictFailure(t, v), lines, genericNext(t), run);
 }
 
@@ -550,15 +555,15 @@ export function genericVerdict(env: TrainEnv, t: TrainRecord): TrainOut {
 export function genericNext(t: TrainRecord): string {
   const n = t.nonce;
   const merged = (pr: string) => t.merged.some(m => m.pr === pr);
-  if (t.state === 'built' || t.state === 'pushed') return `${Q} train build --train ${n}`;
-  if (!t.verdict) return `${Q} train verdict --train ${n}`;
+  if (t.state === 'built' || t.state === 'pushed') return `${Q} train build --train ${shellArg(n)}`;
+  if (!t.verdict) return `${Q} train verdict --train ${shellArg(n)}`;
   const v = t.verdict;
   const next = t.slots.slice(0, v.landable).find(s => !merged(s.pr));
-  if (next) return `${Q} train land --train ${n} --pr ${next.pr}`;
+  if (next) return `${Q} train land --train ${shellArg(n)} --pr ${shellArg(next.pr)}`;
   const rest = t.slots.filter(s => !merged(s.pr) && s.pr !== v.culprit);
-  if (v.kind === 'green' || v.kind === 'attributed') return rest.length ? `${Q} train build ${prsArgs(rest, t.explicit_order)}` : `${Q} train prune --train ${n}`;
+  if (v.kind === 'green' || v.kind === 'attributed') return rest.length ? `${Q} train build ${prsArgs(rest, t.explicit_order)}` : `${Q} train prune --train ${shellArg(n)}`;
   if (v.kind === 'red-on-main') return `fix forward on main first, then ${Q} train build ${prsArgs(t.slots, t.explicit_order)}`;
-  if (v.kind === 'unattributed') return `repair the red cases, or seat the PRs in another order (never this train unchanged): ${Q} train build --prs ${t.slots.map(s => `${s.pr}@${s.head}`).join(',')} --order <new order>`;
+  if (v.kind === 'unattributed') return `repair the red cases, or seat the PRs in another order (never this train unchanged): ${Q} train build --prs ${shellArg(t.slots.map(s => `${s.pr}@${s.head}`).join(','))} --order <new order>`;
   return `diagnose the incomplete prefix run, then ${Q} train build ${prsArgs(t.slots, t.explicit_order)} (a new train)`;
 }
 

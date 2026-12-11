@@ -13,6 +13,7 @@
  * fails, since an unread list is not an empty one.
  */
 import * as fs from 'node:fs';
+const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff]+/g, ' ');
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from '../../lib/spawn-sync';
@@ -64,5 +65,5 @@ export function stackTests(repoRoot: string, baseSha: string, slots: TrainSlot[]
 export function stackTestLine(r: StackTestResult): string {
   if (!r.ok && !r.files.length) return `STACK_TESTS: #${r.pr} T${r.prefix} FAIL: ${r.detail}`;
   if (!r.files.length) return `STACK_TESTS: #${r.pr} T${r.prefix} no new test files`;
-  return `STACK_TESTS: #${r.pr} T${r.prefix} ${r.files.length} new test file(s) ${r.ok ? 'pass' : 'FAIL'} (${r.files.join(', ')})${r.ok ? '' : `: ${r.detail}`}`;
+  return `STACK_TESTS: #${clean(String(r.pr))} T${r.prefix} ${r.files.length} new test file(s) ${r.ok ? 'pass' : 'FAIL'} (${r.files.map(clean).join(', ')})${r.ok ? '' : `: ${clean(r.detail)}`}`;
 }

@@ -12,9 +12,13 @@
  * (GST-3562 part 4) and is refused. Anything that does not qualify prints `NO_STOP: refused` and exits 3: that stop still goes to the owner.
  */
 import { spawnSync } from '../lib/spawn-sync';
+import { shellArg } from '../lib/run-evidence';
 import * as path from 'node:path';
 import { EXIT, exitTableHelp } from '../lib/headless-artifacts';
-import { appendLedger, checkNoStop, ledgerPath, readLedger } from '../lib/no-stop';
+import { appendLedger, checkNoStop, ledgerPath, NO_STOP_INVISIBLE, readLedger } from '../lib/no-stop';
+import { runScriptSync } from '../lib/script-invocation';
+
+const INVISIBLE_G = new RegExp(`${NO_STOP_INVISIBLE.source}+`, 'g');
 
 const HELP = `gstack-no-stop — record one of the no-stop defaults (docs/review-policy.md#no-stop)
 
@@ -32,7 +36,7 @@ const HELP = `gstack-no-stop — record one of the no-stop defaults (docs/review
 
 ${exitTableHelp()}`;
 
-const flag = (args: string[], name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const flag = (args: string[], name: string) => { const eq = args.find(a => a.startsWith(`${name}=`)); if (eq) return eq.slice(name.length + 1); const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 const git = (args: string[]) => spawnSync('git', args, { cwd: process.cwd(), encoding: 'utf8', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
 const NEEDS_RANGE = ['test-timeout-fix'];
 const AUTOPLAN_EVIDENCE = /^autoplan:\S+@gate_rev=\d+$/;
@@ -60,7 +64,7 @@ function record(args: string[], json: boolean): number {
     return EXIT.refused;
   }
   const lines = [`NO_STOP: ${cls} recorded (${v.detail})`, `NO_STOP_FILE: ${file}`];
-  if (cls === 'test-timeout-fix') lines.push(`GATE_DISPOSITION: kept reason="no-stop test-timeout-fix: ${v.record.reason}"`);
+  if (cls === 'test-timeout-fix') lines.push(`GATE_DISPOSITION: kept reason="no-stop test-timeout-fix: ${v.record.reason.replace(/([\\"$`])/g, '\\$1')}"`);
   appendLedger(file, v.record);
   process.stdout.write(json ? JSON.stringify({ ok: true, record: v.record, detail: v.detail, file }) + '\n' : lines.join('\n') + '\n');
   return EXIT.ok;
@@ -76,8 +80,8 @@ function main(argv: string[]): number {
     const file = ledgerPath(process.cwd());
     if (!src || !file) { process.stderr.write(`gstack-no-stop import: ${src ? 'not inside a git checkout' : '--from <file> is required'}\n`); return EXIT.usage; }
     const have = readLedger(file);
-    const rows = readLedger(src);
-    const eligible = rows.filter(r => r.class === 'autoplan-regate' && r.reason && AUTOPLAN_EVIDENCE.test(r.evidence ?? ''));
+    const rows = readLedger(src, { lenient: true });
+    const eligible = rows.filter(r => r.class === 'autoplan-regate' && r.reason && AUTOPLAN_EVIDENCE.test(r.evidence ?? '') && !NO_STOP_INVISIBLE.test(r.reason) && !NO_STOP_INVISIBLE.test(r.evidence ?? ''));
     const fresh = eligible.filter(r => !have.some(h => JSON.stringify(h) === JSON.stringify(r)));
     for (const r of fresh) appendLedger(file, r);
     const skipped = rows.length - eligible.length;
@@ -87,11 +91,11 @@ function main(argv: string[]): number {
   if (cmd === 'list') {
     const file = ledgerPath(process.cwd());
     const rows = readLedger(file);
-    process.stdout.write(json ? JSON.stringify({ file, records: rows }) + '\n' : [...rows.map(r => `NO_STOP: ${r.class} ${r.reason} (${r.evidence})`), `NO_STOP_FILE: ${file ?? 'none (not a git checkout)'}`].join('\n') + '\n');
+    process.stdout.write(json ? JSON.stringify({ file, records: rows }) + '\n' : [...rows.map(r => `NO_STOP: ${String(r.class).replace(INVISIBLE_G, ' ')} ${r.reason.replace(INVISIBLE_G, ' ')} (${(r.evidence ?? '').replace(INVISIBLE_G, ' ')})`), `NO_STOP_FILE: ${file ?? 'none (not a git checkout)'}`].join('\n') + '\n');
     return EXIT.ok;
   }
   process.stderr.write(`gstack-no-stop: unknown command ${cmd}\n${HELP}\n`);
   return EXIT.usage;
 }
 
-process.exit(main(process.argv.slice(2)));
+try { process.exit(main(process.argv.slice(2))); } catch (e) { process.stderr.write(`gstack-no-stop: ${e instanceof Error ? e.message : String(e)}\n`); process.exit(EXIT.fail); }
