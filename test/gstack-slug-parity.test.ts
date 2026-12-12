@@ -460,3 +460,632 @@ describe('G2: linked worktrees share the main checkout identity', () => {
     expect(fs.readFileSync(path.join(to, 'learnings.jsonl'), 'utf8')).toBe('{"key":"a"}\n{"key":"b"}\n{"key":"c"}\n');
   });
 });
+
+
+// ── v3 cross-repo slug isolation, ownership & v2 compatibility ───────────────
+describe('v3 cross-repo slug isolation, ownership & v2 compatibility', () => {
+  const ROOT_DIR = path.resolve(import.meta.dir, '..');
+  const GSTACK_SLUG = path.join(ROOT_DIR, 'bin', 'gstack-slug');
+  const LEARN_LOG = path.join(ROOT_DIR, 'bin', 'gstack-learnings-log');
+  const LEARN_SEARCH = path.join(ROOT_DIR, 'bin', 'gstack-learnings-search');
+  const SKILL_START = path.join(ROOT_DIR, 'bin', 'gstack-skill-start');
+  const GIT_FAST = path.join(ROOT_DIR, 'bin', 'gstack-git-fast.sh');
+  const BASELINE_COMMIT = 'df6120112a44bd54707c3e0b8444c4b93e6b4c53';
+
+  let isoTmp: string;
+  let isoHome: string;
+  let isoState: string;
+
+  beforeEach(() => {
+    isoTmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-a05-')));
+    isoHome = path.join(isoTmp, 'home');
+    isoState = path.join(isoHome, '.gstack');
+    fs.mkdirSync(isoState, { recursive: true });
+    // Explicitly disable cross-project sharing to test strict project isolation.
+    fs.writeFileSync(path.join(isoState, 'config.yaml'), 'cross_project_learnings: false\n');
+  });
+
+  afterEach(() => {
+    fs.rmSync(isoTmp, { recursive: true, force: true });
+  });
+
+  function isoEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+    const { GSTACK_PROJECT_SLUG: _1, GSTACK_HOME: _2, GSTACK_STATE_ROOT: _3, ...rest } = process.env;
+    return { ...rest, HOME: isoHome, GSTACK_HOME: isoState, ...extra };
+  }
+
+  function makeGitRepo(relDir: string, remoteUrl?: string): string {
+    const dir = path.join(isoTmp, relDir);
+    fs.mkdirSync(dir, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', '-b', 'main', dir], { encoding: 'utf8', timeout: 30_000 }).status).toBe(0);
+    if (remoteUrl) {
+      expect(spawnSync('git', ['-C', dir, 'remote', 'add', 'origin', remoteUrl], { encoding: 'utf8', timeout: 30_000 }).status).toBe(0);
+    }
+    return dir;
+  }
+
+  function bashSlugIn(cwd: string, extraArgs: string[] = []): { status: number | null; stdout: string; stderr: string; slug: string } {
+    const r = spawnSync('bash', [GSTACK_SLUG, ...extraArgs], {
+      cwd,
+      env: isoEnv(),
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    const m = r.stdout.match(/^SLUG=(.+)$/m);
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, slug: m ? m[1].trim() : '' };
+  }
+
+  test('cross-version compatibility: df61201 v2 readers read state written by v3 for normal and colliding repos', async () => {
+    const { slugFromEnvironment } = await import('../lib/bin-context');
+    const a = makeGitRepo('xver/one/app');
+    const b = makeGitRepo('xver/two/app');
+
+    // Write state with new v3 code (Bash for a, TS for b).
+    const slugA = bashSlugIn(a).slug;
+    const slugB = slugFromEnvironment(isoState, b);
+    expect(slugA).toBe('app');
+    expect(slugB).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(slugB).not.toBe(slugA);
+
+    // Top-level v2 cache entries MUST remain exact "v2:<slug>" for older installs.
+    const v2A = path.join(isoState, 'slug-cache', path.join(a, '.git').replace(/\//g, '_'));
+    const v2B = path.join(isoState, 'slug-cache', path.join(b, '.git').replace(/\//g, '_'));
+    expect(fs.readFileSync(v2A, 'utf8')).toBe(`v2:${slugA}`);
+    expect(fs.readFileSync(v2B, 'utf8')).toBe(`v2:${slugB}`);
+
+    // v3 cache entries and .repo-identity files exist alongside v2.
+    expect(fs.readFileSync(path.join(isoState, 'projects', slugA, '.repo-identity'), 'utf8').trim()).toBe(`git:${path.join(a, '.git')}`);
+    expect(fs.readFileSync(path.join(isoState, 'projects', slugB, '.repo-identity'), 'utf8').trim()).toBe(`git:${path.join(b, '.git')}`);
+
+    // If git history includes baseline commit df61201, execute its actual Bash + TS readers.
+    const hasBaseline = spawnSync('git', ['-C', ROOT_DIR, 'cat-file', '-t', BASELINE_COMMIT], { encoding: 'utf8', timeout: 10_000 }).stdout.trim() === 'commit';
+    if (hasBaseline) {
+      const oldDir = path.join(isoTmp, 'old-df61201');
+      fs.mkdirSync(path.join(oldDir, 'bin'), { recursive: true });
+      fs.mkdirSync(path.join(oldDir, 'lib'), { recursive: true });
+      for (const rel of [
+        'bin/gstack-slug',
+        'bin/gstack-remote-identity.sh',
+        'bin/gstack-state-root.sh',
+        'bin/gstack-git-fast.sh',
+        'lib/bin-context.ts',
+        'lib/remote-identity.ts',
+        'lib/state-root.ts',
+      ]) {
+        const show = spawnSync('git', ['-C', ROOT_DIR, 'show', `${BASELINE_COMMIT}:${rel}`], { encoding: 'utf8', timeout: 10_000 });
+        expect(show.status).toBe(0);
+        const dest = path.join(oldDir, rel);
+        fs.writeFileSync(dest, show.stdout);
+        if (rel.startsWith('bin/')) fs.chmodSync(dest, 0o755);
+      }
+
+      // Old df61201 Bash gstack-slug reads both v2 entries cleanly.
+      const oldA = spawnSync('bash', [path.join(oldDir, 'bin', 'gstack-slug'), '--get', 'SLUG'], { cwd: a, env: isoEnv(), encoding: 'utf8', timeout: 15_000 });
+      const oldB = spawnSync('bash', [path.join(oldDir, 'bin', 'gstack-slug'), '--get', 'SLUG'], { cwd: b, env: isoEnv(), encoding: 'utf8', timeout: 15_000 });
+      expect(oldA.status).toBe(0);
+      expect(oldB.status).toBe(0);
+      expect(oldA.stdout.trim()).toBe(slugA);
+      expect(oldB.stdout.trim()).toBe(slugB);
+
+      // Old df61201 TS readVersionedSlugCache + slugFromEnvironment read both cleanly.
+      const oldTs = spawnSync(
+        'bun',
+        [
+          '-e',
+          `import { readVersionedSlugCache, slugFromEnvironment } from ${JSON.stringify(path.join(oldDir, 'lib', 'bin-context.ts'))};
+           console.log(JSON.stringify({
+             ra: readVersionedSlugCache(${JSON.stringify(isoState)}, ${JSON.stringify(a)}),
+             rb: readVersionedSlugCache(${JSON.stringify(isoState)}, ${JSON.stringify(b)}),
+             sa: slugFromEnvironment(${JSON.stringify(isoState)}, ${JSON.stringify(a)}),
+             sb: slugFromEnvironment(${JSON.stringify(isoState)}, ${JSON.stringify(b)}),
+           }));`,
+        ],
+        { cwd: a, env: isoEnv(), encoding: 'utf8', timeout: 15_000 },
+      );
+      expect(oldTs.status, oldTs.stderr).toBe(0);
+      expect(JSON.parse(oldTs.stdout.trim())).toEqual({ ra: slugA, rb: slugB, sa: slugA, sb: slugB });
+    }
+  });
+
+  test('sticky v2 app + later remote me/app stays app across Bash and TS (and moving a local-only folder changes identity)', async () => {
+    const { slugFromEnvironment, readVersionedSlugCache } = await import('../lib/bin-context');
+    const repo = makeGitRepo('sticky/app');
+
+    // Seed pre-upgrade v2 cache and existing project data (no .repo-identity yet).
+    const cacheDir = path.join(isoState, 'slug-cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, path.join(repo, '.git').replace(/\//g, '_')), 'v2:app');
+    const appDir = path.join(isoState, 'projects', 'app');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(path.join(appDir, 'learnings.jsonl'), '{"key":"existing","insight":"keep me"}\n');
+
+    // Repo later adds origin https://example.com/me/app.git (which would derive me-app if re-derived).
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://example.com/me/app.git'], { encoding: 'utf8', timeout: 15_000 }).status).toBe(0);
+
+    // Bash migration seeds v3 from v2, preserves "app", claims .repo-identity, and preserves learnings.
+    expect(bashSlugIn(repo).slug).toBe('app');
+    expect(slugFromEnvironment(isoState, repo)).toBe('app');
+    expect(readVersionedSlugCache(isoState, repo)).toBe('app');
+    expect(fs.readFileSync(path.join(appDir, '.repo-identity'), 'utf8').trim()).toBe('remote:example.com/me/app');
+    expect(fs.readFileSync(path.join(appDir, 'learnings.jsonl'), 'utf8')).toContain('keep me');
+
+    // Separate home: TS-first migration also stays "app".
+    const tsState = path.join(isoTmp, 'ts-sticky-state');
+    fs.mkdirSync(path.join(tsState, 'slug-cache'), { recursive: true });
+    fs.writeFileSync(path.join(tsState, 'slug-cache', path.join(repo, '.git').replace(/\//g, '_')), 'v2:app');
+    fs.mkdirSync(path.join(tsState, 'projects', 'app'), { recursive: true });
+    fs.writeFileSync(path.join(tsState, 'projects', 'app', 'learnings.jsonl'), '{"key":"ts-keep"}\n');
+    expect(slugFromEnvironment(tsState, repo)).toBe('app');
+    expect(fs.readFileSync(path.join(tsState, 'projects', 'app', '.repo-identity'), 'utf8').trim()).toBe('remote:example.com/me/app');
+
+    // Moving a local-only folder (no remote) changes its git common-dir identity and isolates into a new bucket.
+    const moveState = path.join(isoTmp, 'move-state');
+    fs.mkdirSync(moveState, { recursive: true });
+    const origLocal = makeGitRepo('move-orig/localonly');
+    expect(slugFromEnvironment(moveState, origLocal)).toBe('localonly');
+    const movedLocal = path.join(isoTmp, 'move-dest', 'localonly');
+    fs.mkdirSync(path.dirname(movedLocal), { recursive: true });
+    fs.renameSync(origLocal, movedLocal);
+    const afterMove = slugFromEnvironment(moveState, movedLocal);
+    expect(afterMove).toMatch(/^localonly-[0-9a-f]{8}$/);
+    expect(afterMove).not.toBe('localonly');
+  });
+
+  test('colliding local "app" repos isolate in both launch orders, Bash-first and TS-first, with zero learnings leakage', async () => {
+    const { slugFromEnvironment, readVersionedSlugCache } = await import('../lib/bin-context');
+    const { collisionSlug, normalizeIdentityPath } = await import('../lib/remote-identity');
+
+    for (const order of ['AB', 'BA'] as const) {
+      for (const starter of ['bash', 'ts'] as const) {
+        const subState = path.join(isoTmp, `local-${order}-${starter}`);
+        fs.mkdirSync(subState, { recursive: true });
+        fs.writeFileSync(path.join(subState, 'config.yaml'), 'cross_project_learnings: false\n');
+        const repoA = makeGitRepo(`loc-${order}-${starter}/one/app`);
+        const repoB = makeGitRepo(`loc-${order}-${starter}/two/app`);
+        const [first, second] = order === 'AB' ? [repoA, repoB] : [repoB, repoA];
+
+        const runBash = (cwd: string) => {
+          const r = spawnSync('bash', [GSTACK_SLUG], { cwd, env: isoEnv({ GSTACK_HOME: subState }), encoding: 'utf8', timeout: 30_000 });
+          expect(r.status, r.stderr).toBe(0);
+          return r.stdout.match(/^SLUG=(.+)$/m)![1].trim();
+        };
+
+        const s1 = starter === 'bash' ? runBash(first) : slugFromEnvironment(subState, first);
+        const s2 = starter === 'bash' ? runBash(second) : slugFromEnvironment(subState, second);
+        expect(s1).toBe('app');
+        const expectedSecond = collisionSlug('app', `git:${normalizeIdentityPath(path.join(second, '.git'))}`);
+        expect(s2).toBe(expectedSecond);
+        expect(s2).not.toBe(s1);
+
+        // Cross-check the other runtime agrees identically.
+        expect(starter === 'bash' ? slugFromEnvironment(subState, first) : runBash(first)).toBe(s1);
+        expect(starter === 'bash' ? slugFromEnvironment(subState, second) : runBash(second)).toBe(s2);
+        expect(readVersionedSlugCache(subState, first)).toBe(s1);
+        expect(readVersionedSlugCache(subState, second)).toBe(s2);
+
+        // Log an observed learning in first; search in second must return empty (zero cross-repo leak).
+        const logRes = spawnSync(
+          'bash',
+          [LEARN_LOG, JSON.stringify({ skill: 'qa', type: 'pattern', key: `only-${order}-${starter}`, insight: 'Secret repo-one QA pattern', confidence: 9, source: 'observed' })],
+          { cwd: first, env: isoEnv({ GSTACK_HOME: subState }), encoding: 'utf8', timeout: 30_000 },
+        );
+        expect(logRes.status, logRes.stderr).toBe(0);
+        const searchSecond = spawnSync('bash', [LEARN_SEARCH, '--query', 'Secret'], {
+          cwd: second,
+          env: isoEnv({ GSTACK_HOME: subState }),
+          encoding: 'utf8',
+          timeout: 30_000,
+        });
+        expect(searchSecond.status, searchSecond.stderr).toBe(0);
+        expect(searchSecond.stdout).toBe('');
+      }
+    }
+  });
+
+  test('colliding configured origins case/forms-ui vs case-forms/ui isolate in both launch orders, Bash-first and TS-first', async () => {
+    const { slugFromEnvironment, readVersionedSlugCache } = await import('../lib/bin-context');
+    const { collisionSlug, remoteIdentity } = await import('../lib/remote-identity');
+
+    for (const order of ['AB', 'BA'] as const) {
+      for (const starter of ['bash', 'ts'] as const) {
+        const subState = path.join(isoTmp, `rem-${order}-${starter}`);
+        fs.mkdirSync(subState, { recursive: true });
+        fs.writeFileSync(path.join(subState, 'config.yaml'), 'cross_project_learnings: false\n');
+        const urlA = 'https://example.com/case/forms-ui.git';
+        const urlB = 'https://example.com/case-forms/ui.git';
+        const repoA = makeGitRepo(`rem-${order}-${starter}/repo-a`, urlA);
+        const repoB = makeGitRepo(`rem-${order}-${starter}/repo-b`, urlB);
+        const [first, second, secondUrl] = order === 'AB' ? [repoA, repoB, urlB] : [repoB, repoA, urlA];
+
+        const runBash = (cwd: string) => {
+          const r = spawnSync('bash', [GSTACK_SLUG], { cwd, env: isoEnv({ GSTACK_HOME: subState }), encoding: 'utf8', timeout: 30_000 });
+          expect(r.status, r.stderr).toBe(0);
+          return r.stdout.match(/^SLUG=(.+)$/m)![1].trim();
+        };
+
+        const s1 = starter === 'bash' ? runBash(first) : slugFromEnvironment(subState, first);
+        const s2 = starter === 'bash' ? runBash(second) : slugFromEnvironment(subState, second);
+        expect(s1).toBe('case-forms-ui');
+        expect(s2).toBe(collisionSlug('case-forms-ui', remoteIdentity(secondUrl, second)));
+        expect(s2).not.toBe(s1);
+
+        // Cross-runtime parity + hook cache verification.
+        expect(starter === 'bash' ? slugFromEnvironment(subState, first) : runBash(first)).toBe(s1);
+        expect(starter === 'bash' ? slugFromEnvironment(subState, second) : runBash(second)).toBe(s2);
+        expect(readVersionedSlugCache(subState, first)).toBe(s1);
+        expect(readVersionedSlugCache(subState, second)).toBe(s2);
+      }
+    }
+  });
+
+  test('concurrent first-use of two colliding repos atomically assigns distinct stable slugs with zero temp/lock leftovers', async () => {
+    const repoA = makeGitRepo('race/one/app');
+    const repoB = makeGitRepo('race/two/app');
+    const tsHelper = `import { slugFromEnvironment } from ${JSON.stringify(path.join(ROOT_DIR, 'lib', 'bin-context.ts'))}; console.log(slugFromEnvironment(${JSON.stringify(isoState)}, process.cwd()));`;
+
+    const spawnOne = (cwd: string, kind: 'bash' | 'ts') => {
+      const cmd = kind === 'bash' ? ['bash', GSTACK_SLUG, '--get', 'SLUG'] : ['bun', '-e', tsHelper];
+      const proc = Bun.spawn(cmd, { cwd, env: isoEnv() as Record<string, string>, stdout: 'pipe', stderr: 'pipe' });
+      return proc.exited.then(async (code) => ({
+        cwd,
+        code,
+        out: (await new Response(proc.stdout).text()).trim(),
+        err: await new Response(proc.stderr).text(),
+      }));
+    };
+
+    const jobs = [
+      spawnOne(repoA, 'bash'),
+      spawnOne(repoB, 'bash'),
+      spawnOne(repoA, 'ts'),
+      spawnOne(repoB, 'ts'),
+      spawnOne(repoA, 'bash'),
+      spawnOne(repoB, 'ts'),
+      spawnOne(repoA, 'ts'),
+      spawnOne(repoB, 'bash'),
+    ];
+    const results = await Promise.all(jobs);
+    for (const res of results) {
+      expect(res.code, res.err).toBe(0);
+      expect(res.out).toMatch(/^app(-[0-9a-f]{8})?$/);
+    }
+
+    const slugsA = new Set(results.filter((r) => r.cwd === repoA).map((r) => r.out));
+    const slugsB = new Set(results.filter((r) => r.cwd === repoB).map((r) => r.out));
+    expect(slugsA.size).toBe(1);
+    expect(slugsB.size).toBe(1);
+    const [sA] = [...slugsA];
+    const [sB] = [...slugsB];
+    expect(sA).not.toBe(sB);
+    expect([sA, sB].sort()).toEqual(['app', expect.stringMatching(/^app-[0-9a-f]{8}$/)]);
+
+    // Every bucket has matching .repo-identity and zero leftover temp or lock artifacts.
+    for (const [slug, repo] of [[sA, repoA], [sB, repoB]] as const) {
+      const bucket = path.join(isoState, 'projects', slug);
+      expect(fs.readFileSync(path.join(bucket, '.repo-identity'), 'utf8').trim()).toBe(`git:${path.join(repo, '.git')}`);
+      const leftovers = fs.readdirSync(bucket).filter((f) => f.startsWith('.repo-identity.'));
+      expect(leftovers).toEqual([]);
+    }
+  });
+
+  test('safe legacy ownership: ambiguous non-empty legacy bucket is never claimed by startup order and stays intact', async () => {
+    const { slugFromEnvironment } = await import('../lib/bin-context');
+    const repoA = makeGitRepo('ambig/one/app');
+    const repoB = makeGitRepo('ambig/two/app');
+
+    // Ambiguous pre-v3 bucket with user data, no .repo-identity, no ownership evidence.
+    const legacyBucket = path.join(isoState, 'projects', 'app');
+    fs.mkdirSync(legacyBucket, { recursive: true });
+    fs.writeFileSync(path.join(legacyBucket, 'learnings.jsonl'), '{"key":"legacy-secret","insight":"ambiguous history"}\n');
+
+    const sA = bashSlugIn(repoA).slug;
+    const sB = slugFromEnvironment(isoState, repoB);
+    expect(sA).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(sB).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(sA).not.toBe(sB);
+
+    // Ambiguous legacy bucket was NOT claimed and its data stays untouched.
+    expect(fs.existsSync(path.join(legacyBucket, '.repo-identity'))).toBe(false);
+    expect(fs.readFileSync(path.join(legacyBucket, 'learnings.jsonl'), 'utf8')).toContain('ambiguous history');
+
+    // Competing v2 caches also refuse to claim the shared legacy bucket.
+    const compState = path.join(isoTmp, 'competing-v2');
+    fs.mkdirSync(path.join(compState, 'slug-cache'), { recursive: true });
+    fs.mkdirSync(path.join(compState, 'projects', 'app'), { recursive: true });
+    fs.writeFileSync(path.join(compState, 'projects', 'app', 'learnings.jsonl'), '{"key":"both-wrote"}\n');
+    fs.writeFileSync(path.join(compState, 'slug-cache', path.join(repoA, '.git').replace(/\//g, '_')), 'v2:app');
+    fs.writeFileSync(path.join(compState, 'slug-cache', path.join(repoB, '.git').replace(/\//g, '_')), 'v2:app');
+    const cA = slugFromEnvironment(compState, repoA);
+    const cB = slugFromEnvironment(compState, repoB);
+    expect(cA).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(cB).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(cA).not.toBe(cB);
+    expect(fs.existsSync(path.join(compState, 'projects', 'app', '.repo-identity'))).toBe(false);
+  });
+
+  test('worktree with private sentinels: foreign live bucket never enters .former-slugs or startup advice, and foreign --adopt-legacy --from / .repo-identity copy are refused', () => {
+    // Repo A owns projects/app with a private sentinel file.
+    const repoA = makeGitRepo('wt-guard/a/app');
+    expect(bashSlugIn(repoA).slug).toBe('app');
+    fs.writeFileSync(path.join(isoState, 'projects', 'app', 'learnings.jsonl'), '{"key":"private-sentinel","insight":"REPO_A_PRIVATE_SENTINEL"}\n');
+
+    // Repo B (unrelated) with an initial commit and a linked worktree.
+    const repoB = makeGitRepo('wt-guard/b/app');
+    expect(spawnSync('git', ['-C', repoB, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { encoding: 'utf8', timeout: 15_000 }).status).toBe(0);
+    const wtB = path.join(isoTmp, 'wt-guard', 'b-wt');
+    expect(spawnSync('git', ['-C', repoB, 'worktree', 'add', '-q', '-b', 'feat', wtB], { encoding: 'utf8', timeout: 15_000 }).status).toBe(0);
+
+    // Resolve Repo B's main checkout (disambiguated to app-<8hex>), then plant a stale
+    // pre-#2767 pwd-keyed v2 cache entry on wtB pointing at Repo A's live bucket ("app").
+    const slugB = bashSlugIn(repoB).slug;
+    expect(slugB).toMatch(/^app-[0-9a-f]{8}$/);
+    fs.writeFileSync(path.join(isoState, 'slug-cache', wtB.replace(/\//g, '_')), 'v2:app');
+
+    // Resolving from wtB must stay on slugB and NEVER record "app" in .former-slugs.
+    expect(bashSlugIn(wtB).slug).toBe(slugB);
+    const former = bashSlugIn(wtB, ['--get', 'FORMER_SLUGS']);
+    expect(former.status).toBe(0);
+    expect(former.stdout.trim()).toBe('');
+    const formerFile = path.join(isoState, 'projects', slugB, '.former-slugs');
+    expect(fs.existsSync(formerFile)).toBe(false);
+
+    // Even if someone manually injected "app" into .former-slugs, --get FORMER_SLUGS and
+    // gstack-skill-start startup advice must filter out the foreign-owned bucket.
+    fs.writeFileSync(formerFile, 'app\n');
+    expect(bashSlugIn(wtB, ['--get', 'FORMER_SLUGS']).stdout.trim()).toBe('');
+    const startRes = spawnSync('bash', [SKILL_START], { cwd: wtB, env: isoEnv(), encoding: 'utf8', timeout: 30_000 });
+    expect(startRes.status, startRes.stderr).toBe(0);
+    expect(startRes.stdout).not.toContain('--adopt-legacy --from app');
+    expect(startRes.stdout).not.toContain('REPO_A_PRIVATE_SENTINEL');
+
+    // Whole-bucket --adopt-legacy --from <foreign> is refused with non-zero exit and copies nothing.
+    const adoptForeign = bashSlugIn(wtB, ['--adopt-legacy', '--from', 'app']);
+    expect(adoptForeign.status).toBe(1);
+    expect(adoptForeign.stderr).toContain('foreign identity');
+    expect(fs.existsSync(path.join(isoState, 'projects', slugB, 'learnings.jsonl'))).toBe(false);
+
+    // Adopting an unowned former bucket merges user files while NEVER copying .repo-identity.
+    const ownFormer = path.join(isoState, 'projects', 'legacy-own-wt');
+    fs.mkdirSync(ownFormer, { recursive: true });
+    fs.writeFileSync(path.join(ownFormer, 'timeline.jsonl'), '{"event":"from-wt"}\n');
+    // Unparseable/stale marker-named temp file must also never copy over.
+    fs.writeFileSync(path.join(ownFormer, '.repo-identity.stale'), 'bogus\n');
+    const adoptOwn = bashSlugIn(wtB, ['--adopt-legacy', '--from', 'legacy-own-wt']);
+    expect(adoptOwn.status, adoptOwn.stderr).toBe(0);
+    expect(fs.existsSync(path.join(isoState, 'projects', slugB, 'timeline.jsonl'))).toBe(true);
+    expect(fs.existsSync(path.join(isoState, 'projects', slugB, '.repo-identity.stale'))).toBe(false);
+    expect(fs.readFileSync(path.join(isoState, 'projects', slugB, '.repo-identity'), 'utf8').trim()).toBe(`git:${path.join(repoB, '.git')}`);
+  });
+
+  test('readVersionedSlugCache and gstack-git-fast.sh fail closed on foreign-owned buckets and hit on verified v3 state', async () => {
+    const { readVersionedSlugCache } = await import('../lib/bin-context');
+    const repoA = makeGitRepo('fast/one/app');
+    const repoB = makeGitRepo('fast/two/app');
+    expect(bashSlugIn(repoA).slug).toBe('app');
+
+    // Plant a stale v2 cache on repoB pointing at repoA's owned bucket "app".
+    fs.writeFileSync(path.join(isoState, 'slug-cache', path.join(repoB, '.git').replace(/\//g, '_')), 'v2:app');
+
+    // Hook reader fails closed (undefined), never returning repoA's bucket for repoB.
+    expect(readVersionedSlugCache(isoState, repoB)).toBeUndefined();
+
+    // gstack_fast_cached_slug also defers (empty _gg_slug) for repoB, while hitting for verified repoA.
+    const probeFast = (cwd: string) =>
+      spawnSync(
+        'bash',
+        [
+          '-c',
+          `. ${JSON.stringify(GIT_FAST)}; gstack_fast_git_discover; gstack_fast_cached_slug ${JSON.stringify(isoState)} "$_gg_common" "$_gg_root"; printf '%s' "$_gg_slug"`,
+        ],
+        { cwd, env: isoEnv(), encoding: 'utf8', timeout: 15_000 },
+      );
+    expect(probeFast(repoA).stdout).toBe('app');
+    expect(probeFast(repoB).stdout).toBe('');
+  });
+
+  test('stale removed-worktree v2 entries and sibling clones of the same remote never trigger spurious relocation', async () => {
+    const { slugFromEnvironment } = await import('../lib/bin-context');
+    const url = 'https://example.com/acme/keep-bucket.git';
+    const clone1 = makeGitRepo('same-rem/clone1/keep-bucket', url);
+    const clone2 = makeGitRepo('same-rem/clone2/keep-bucket', url);
+
+    // Pre-upgrade v2 state: bucket has pregate.json & learnings, plus a stale removed worktree cache entry.
+    const cacheDir = path.join(isoState, 'slug-cache');
+    const bucket = path.join(isoState, 'projects', 'acme-keep-bucket');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.mkdirSync(bucket, { recursive: true });
+    fs.writeFileSync(path.join(bucket, 'pregate.json'), '{"lanes":[]}\n');
+    fs.writeFileSync(path.join(bucket, 'learnings.jsonl'), '{"keep":true}\n');
+    fs.writeFileSync(path.join(cacheDir, path.join(clone1, '.git').replace(/\//g, '_')), 'v2:acme-keep-bucket');
+    fs.writeFileSync(path.join(cacheDir, path.join(clone2, '.git').replace(/\//g, '_')), 'v2:acme-keep-bucket');
+    fs.writeFileSync(path.join(cacheDir, '_nonexistent_deleted_worktree_keep-bucket_.git'), 'v2:acme-keep-bucket');
+
+    // Both clones claim acme-keep-bucket without relocating to acme-keep-bucket-<8hex>, in both Bash and TS.
+    expect(bashSlugIn(clone1).slug).toBe('acme-keep-bucket');
+    expect(slugFromEnvironment(isoState, clone1)).toBe('acme-keep-bucket');
+    expect(bashSlugIn(clone2).slug).toBe('acme-keep-bucket');
+    expect(slugFromEnvironment(isoState, clone2)).toBe('acme-keep-bucket');
+    expect(fs.readFileSync(path.join(bucket, '.repo-identity'), 'utf8').trim()).toBe('remote:example.com/acme/keep-bucket');
+    expect(fs.readFileSync(path.join(bucket, 'pregate.json'), 'utf8')).toContain('"lanes"');
+  });
+
+  test('reused checkout path with changed origin invalidates warm v3/fast caches, and warm v3 hit spawns zero git processes', async () => {
+    const { slugFromEnvironment, readVersionedSlugCache } = await import('../lib/bin-context');
+    const work = makeGitRepo('reuse/work', 'https://example.com/org-a/widget.git');
+    expect(bashSlugIn(work).slug).toBe('org-a-widget');
+    expect(slugFromEnvironment(isoState, work)).toBe('org-a-widget');
+
+    // Warm hit with a poisoned git binary on PATH must spawn ZERO git processes.
+    const poisonBin = path.join(path.dirname(isoState), 'poison-git-bin');
+    fs.mkdirSync(poisonBin, { recursive: true });
+    fs.writeFileSync(path.join(poisonBin, 'git'), '#!/bin/sh\necho "UNEXPECTED_GIT_SPAWN" >&2\nexit 99\n', { mode: 0o755 });
+    const warmBash = spawnSync('bash', [GSTACK_SLUG], {
+      cwd: work,
+      env: { ...isoEnv(), PATH: `${poisonBin}:${process.env.PATH ?? '/usr/bin:/bin'}` },
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    expect(warmBash.status, warmBash.stderr).toBe(0);
+    expect(warmBash.stdout).toContain('SLUG=org-a-widget');
+    expect(warmBash.stderr).not.toContain('UNEXPECTED_GIT_SPAWN');
+
+    // Now wipe and re-clone the exact same path to a DIFFERENT repository (org-b/widget).
+    fs.rmSync(work, { recursive: true, force: true });
+    makeGitRepo('reuse/work', 'https://example.com/org-b/widget.git');
+
+    // Hook reader and fast-path helper must NOT return org-a-widget for the replaced checkout.
+    expect(readVersionedSlugCache(isoState, work)).toBeUndefined();
+    const fastProbe = spawnSync(
+      'bash',
+      [
+        '-c',
+        `. ${JSON.stringify(GIT_FAST)}; gstack_fast_git_discover; gstack_fast_cached_slug ${JSON.stringify(isoState)} "$_gg_common" "$_gg_root"; printf '%s' "$_gg_slug"`,
+      ],
+      { cwd: work, env: isoEnv(), encoding: 'utf8', timeout: 15_000 },
+    );
+    expect(fastProbe.stdout).toBe('');
+
+    // Full resolvers (Bash & TS) must move to org-b-widget and never enter org-a-widget.
+    expect(bashSlugIn(work).slug).toBe('org-b-widget');
+    expect(slugFromEnvironment(isoState, work)).toBe('org-b-widget');
+    expect(fs.readFileSync(path.join(isoState, 'projects', 'org-a-widget', '.repo-identity'), 'utf8').trim()).toBe('remote:example.com/org-a/widget');
+    expect(fs.readFileSync(path.join(isoState, 'projects', 'org-b-widget', '.repo-identity'), 'utf8').trim()).toBe('remote:example.com/org-b/widget');
+  });
+
+  test('underscore-ambiguous v2 paths (/a_b/c/app vs /a/b_c/app) detect competition via bounded backtracking', async () => {
+    const { slugFromEnvironment } = await import('../lib/bin-context');
+    const repo1 = makeGitRepo('ucol/a_b/c/app');
+    const repo2 = makeGitRepo('ucol/a/b_c/app');
+
+    // Both paths encode to the exact same legacy v2 cache filename!
+    const v2Key1 = path.join(repo1, '.git').replace(/\//g, '_');
+    const v2Key2 = path.join(repo2, '.git').replace(/\//g, '_');
+    expect(v2Key1).toBe(v2Key2);
+
+    const cacheDir = path.join(isoState, 'slug-cache');
+    const legacyBucket = path.join(isoState, 'projects', 'app');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.mkdirSync(legacyBucket, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, v2Key1), 'v2:app');
+    fs.writeFileSync(path.join(legacyBucket, 'learnings.jsonl'), '{"legacy":true}\n');
+
+    // Neither repo may silently claim the contested unowned legacy bucket.
+    const s1Bash = bashSlugIn(repo1).slug;
+    const s1Ts = slugFromEnvironment(isoState, repo1);
+    expect(s1Bash).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(s1Ts).toBe(s1Bash);
+    const s2Bash = bashSlugIn(repo2).slug;
+    const s2Ts = slugFromEnvironment(isoState, repo2);
+    expect(s2Bash).toMatch(/^app-[0-9a-f]{8}$/);
+    expect(s2Ts).toBe(s2Bash);
+    expect(s1Bash).not.toBe(s2Bash);
+    expect(fs.existsSync(path.join(legacyBucket, '.repo-identity'))).toBe(false);
+  });
+
+  test('invalid GSTACK_PROJECT_SLUG=".." still enforces ownership isolation, and unseeded unowned bucket records CONTESTED_LEGACY and blocks --adopt-legacy --from', async () => {
+    const { slugFromEnvironment } = await import('../lib/bin-context');
+    const repoA = makeGitRepo('envpin/a/app');
+    const repoB = makeGitRepo('envpin/b/app');
+    expect(bashSlugIn(repoA).slug).toBe('app');
+
+    // With GSTACK_PROJECT_SLUG="..", repoB must NOT bypass ownership checks into repoA's "app" bucket.
+    const rPin = spawnSync('bash', [GSTACK_SLUG], {
+      cwd: repoB,
+      env: isoEnv({ GSTACK_PROJECT_SLUG: '..' }),
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(rPin.status, rPin.stderr).toBe(0);
+    const slugB = rPin.stdout.match(/^SLUG=(.+)$/m)?.[1] ?? '';
+    expect(slugB).toMatch(/^app-[0-9a-f]{8}$/);
+
+    // Unowned non-empty bucket with NO v2 seed sets CONTESTED_LEGACY (v3 legacy: line) for both repos
+    // and refuses whole-bucket --adopt-legacy --from once another repo also contests it.
+    const subState = path.join(path.dirname(isoState), 'contested-no-seed');
+    fs.mkdirSync(path.join(subState, 'projects', 'sharedbox'), { recursive: true });
+    fs.writeFileSync(path.join(subState, 'projects', 'sharedbox', 'learnings.jsonl'), '{"who":"unknown"}\n');
+    const c1 = makeGitRepo('contested/one/sharedbox');
+    const c2 = makeGitRepo('contested/two/sharedbox');
+    const s1 = slugFromEnvironment(subState, c1);
+    const r1 = spawnSync('bash', [GSTACK_SLUG], { cwd: c1, env: isoEnv({ GSTACK_HOME: subState }), encoding: 'utf8', timeout: 30_000 });
+    expect(r1.status, r1.stderr).toBe(0);
+    expect(r1.stdout.match(/^SLUG=(.+)$/m)?.[1]).toBe(s1);
+    expect(s1).toMatch(/^sharedbox-[0-9a-f]{8}$/);
+    const v3Dir = path.join(subState, 'slug-cache', 'v3');
+    const v3Text = fs.readdirSync(v3Dir).map(f => fs.readFileSync(path.join(v3Dir, f), 'utf8')).join('\n');
+    expect(v3Text).toContain('legacy:sharedbox');
+
+    // Second repo resolves to its own isolated slug; attempting --adopt-legacy --from sharedbox is refused
+    // because c1's v3 entry records legacy:sharedbox.
+    const r2 = spawnSync('bash', [GSTACK_SLUG], { cwd: c2, env: isoEnv({ GSTACK_HOME: subState }), encoding: 'utf8', timeout: 30_000 });
+    expect(r2.status, r2.stderr).toBe(0);
+    const adoptContested = spawnSync('bash', [GSTACK_SLUG, '--adopt-legacy', '--from', 'sharedbox'], {
+      cwd: c2,
+      env: isoEnv({ GSTACK_HOME: subState }),
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    expect(adoptContested.status).toBe(1);
+    expect(adoptContested.stderr).toContain('foreign identity');
+  });
+
+  test('local -> remote A -> remote B replacement isolates B while keeping local -> remote A sticky', async () => {
+    const { slugFromEnvironment } = await import('../lib/bin-context');
+    const repo = makeGitRepo('l2r/app');
+    expect(bashSlugIn(repo).slug).toBe('app');
+    expect(slugFromEnvironment(isoState, repo)).toBe('app');
+
+    // First remote adoption stays sticky (#2212) and records rem: in v3.
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://example.com/org-a/app.git'], { encoding: 'utf8', timeout: 15_000 }).status).toBe(0);
+    expect(bashSlugIn(repo).slug).toBe('app');
+    expect(slugFromEnvironment(isoState, repo)).toBe('app');
+
+    // Switching origin to a DIFFERENT remote B invalidates sticky inheritance and isolates B.
+    expect(spawnSync('git', ['-C', repo, 'remote', 'set-url', 'origin', 'https://example.com/org-b/app.git'], { encoding: 'utf8', timeout: 15_000 }).status).toBe(0);
+    expect(bashSlugIn(repo).slug).toBe('org-b-app');
+    expect(slugFromEnvironment(isoState, repo)).toBe('org-b-app');
+  });
+
+  test('multi-URL origin uses Git first-URL semantics, relative remotes stay distinct, and config.worktree/[include] hit warm in readVersionedSlugCache', async () => {
+    const { slugFromEnvironment, readVersionedSlugCache } = await import('../lib/bin-context');
+
+    // 1. Multi-URL origin: changing primary URL while keeping mirror invalidates warm cache.
+    const multi = makeGitRepo('multi-url/work', 'https://example.com/org-a/repo.git');
+    expect(spawnSync('git', ['-C', multi, 'remote', 'set-url', '--add', 'origin', 'https://example.com/mirror/repo.git'], { encoding: 'utf8', timeout: 15_000 }).status).toBe(0);
+    expect(bashSlugIn(multi).slug).toBe('org-a-repo');
+    expect(readVersionedSlugCache(isoState, multi)).toBe('org-a-repo');
+    // Replace first URL only (keeping second mirror URL unchanged) -> must invalidate & move to org-b-repo.
+    const cfgPath = path.join(multi, '.git', 'config');
+    fs.writeFileSync(cfgPath, fs.readFileSync(cfgPath, 'utf8').replace('https://example.com/org-a/repo.git', 'https://example.com/org-b/repo.git'));
+    expect(readVersionedSlugCache(isoState, multi)).toBeUndefined();
+    expect(bashSlugIn(multi).slug).toBe('org-b-repo');
+    expect(slugFromEnvironment(isoState, multi)).toBe('org-b-repo');
+
+    // 2. config.worktree / [include] repository still hits warm in readVersionedSlugCache and invalidates on edit.
+    const sparse = makeGitRepo('sparse-cfg/work', 'https://example.com/org-s/sparse.git');
+    fs.writeFileSync(path.join(sparse, '.git', 'config.worktree'), '[core]\n\tsparseCheckout = true\n');
+    expect(bashSlugIn(sparse).slug).toBe('org-s-sparse');
+    expect(readVersionedSlugCache(isoState, sparse)).toBe('org-s-sparse');
+    fs.writeFileSync(path.join(sparse, '.git', 'config.worktree'), '[core]\n\tsparseCheckout = false\n');
+    expect(readVersionedSlugCache(isoState, sparse)).toBeUndefined();
+
+    // 3. Relative remotes under different parents (../mirror/widget.git) resolve to distinct identities and compete.
+    const p1 = path.join(path.dirname(isoState), 'rel-one');
+    const p2 = path.join(path.dirname(isoState), 'rel-two');
+    fs.mkdirSync(path.join(p1, 'mirror', 'widget.git'), { recursive: true });
+    fs.mkdirSync(path.join(p2, 'mirror', 'widget.git'), { recursive: true });
+    const r1 = makeGitRepo('rel-one-repo/app', '../mirror/widget.git');
+    const r2 = makeGitRepo('rel-two-repo/app', '../mirror/widget.git');
+    const sub = path.join(path.dirname(isoState), 'rel-state');
+    fs.mkdirSync(path.join(sub, 'slug-cache'), { recursive: true });
+    fs.mkdirSync(path.join(sub, 'projects', 'mirror-widget'), { recursive: true });
+    fs.writeFileSync(path.join(sub, 'projects', 'mirror-widget', 'learnings.jsonl'), '{"legacy":true}\n');
+    fs.writeFileSync(path.join(sub, 'slug-cache', path.join(r1, '.git').replace(/\//g, '_')), 'v2:mirror-widget');
+    fs.writeFileSync(path.join(sub, 'slug-cache', path.join(r2, '.git').replace(/\//g, '_')), 'v2:mirror-widget');
+    const s1 = slugFromEnvironment(sub, r1);
+    const s2 = slugFromEnvironment(sub, r2);
+    expect(s1).toMatch(/^mirror-widget-[0-9a-f]{8}$/);
+    expect(s2).toMatch(/^mirror-widget-[0-9a-f]{8}$/);
+    expect(s1).not.toBe(s2);
+  });
+});
